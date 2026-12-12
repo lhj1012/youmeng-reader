@@ -232,7 +232,8 @@ impl ReaderSession {
         if let Some(&(s, e)) = self.pages.get(self.page_index) {
             let e = e.min(self.units.len());
             let s = s.min(e);
-            String::from_utf16_lossy(&self.units[s..e])
+            // 图片占位符 `\u{FFFC}` 不在正文里显示（插图在文本下方单独渲染）。
+            String::from_utf16_lossy(&self.units[s..e]).replace('\u{FFFC}', "")
         } else {
             String::new()
         }

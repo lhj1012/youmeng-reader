@@ -32,9 +32,14 @@ pub struct PdfDoc {
 
 impl PdfDoc {
     /// 打开路径处的文档并读取页数。
+    ///
+    /// 注意：`mupdf::Document::open` 要求 `AsRef<FilePath>`；`FilePath` 在 **Windows 上是
+    /// `str`**（仅接受 UTF-8 路径），`&Path` 只在 unix 实现 `AsRef<FilePath>`。为跨平台，
+    /// 这里统一转成 `String`（UTF-8）再打开。
     pub fn open<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
         let path_ref: &Path = path.as_ref();
-        let doc = Document::open(path_ref)
+        let path_str = path_ref.to_string_lossy().into_owned();
+        let doc = Document::open(&path_str)
             .map_err(|e| anyhow::anyhow!("MuPDF 打开文档失败 {:?}: {e}", path_ref))?;
         let n = doc
             .page_count()
