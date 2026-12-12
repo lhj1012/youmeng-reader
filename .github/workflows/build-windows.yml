@@ -3,6 +3,14 @@ name: build-windows
 # windows-2022 原生构建：
 #   1) 单独一个 job 验证 MuPDF 能否在 Windows 原生（MSVC）编译通过，输出成败与日志；
 #   2) 主 job 用 cargo build --release 构建 app、cargo test -p core，并产出 exe artifact。
+#
+# MuPDF 修复说明：
+#   mupdf-sys 0.4.4 在 MSVC 下会把 resources/fonts/{droid,noto,sil,han} 交给 bin2coff.exe
+#   转 obj，但该 crate 发布时用 [exclude] 把这些字体剔除了 -> libresources.vcxproj
+#   报 "Couldn't open file ...DroidSansFallback.ttf" -> MSB3721 -> mupdf-sys 构建失败(101)。
+#   mupdf 0.8.0 已在上游修复：build 时代码 (msbuild.rs::remove_libresources_fonts) 会从
+#   libresources.vcxproj 中删除这些缺失字体的引用，并 patch geometry.c 的 NAN 兼容 VS2022。
+#   因此这里把探测 crate 升级到 mupdf 0.8.0（默认仅 base14-fonts，最小化、快速）。
 
 on:
   push:
@@ -29,7 +37,7 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Create temp crate depending on mupdf = "0.4"
+      - name: Create temp crate depending on mupdf = "0.8.0" (fixed fonts)
         shell: pwsh
         run: |
           $dir = Join-Path $env:RUNNER_TEMP "mupdf_probe"
@@ -39,10 +47,10 @@ jobs:
           name = "mupdf_probe"
           version = "0.1.0"
           edition = "2021"
-          rust-version = "1.80"
+          rust-version = "1.82"
 
           [dependencies]
-          mupdf = "0.4"
+          mupdf = { version = "0.8.0", default-features = false, features = ["base14-fonts"] }
           '@ -replace '^          ', '' | Set-Content -Encoding utf8 (Join-Path $dir "Cargo.toml")
           @'
           fn main() {

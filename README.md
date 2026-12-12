@@ -166,11 +166,28 @@ Build error, exit code 2
 上无法用它可靠产出 Windows 目标。因此**必须在 windows-2022 原生 MSVC（clang/libclang + MSVC
 linker）环境验证**，这正是 CI 中独立 `mupdf-probe` job 的用途。
 
+### windows-2022 / MSVC 根因与修复（已定位）
+在 `windows-2022` 原生 MSVC 实测：`mupdf-sys 0.4.4` 的 MSVC 构建在 `libresources.vcxproj`
+阶段失败（`error MSB3721`，`failed to run custom build command for mupdf-sys`，exit 101）。
+根因：该工程用 `bin2coff.exe` 把 `resources\fonts\droid\DroidSansFallback.ttf` 等字体转 obj，
+但 crate 发布时通过 `[package.exclude]` 把 `mupdf/resources/fonts/{droid,noto,sil,han}/*` 全部
+剔除，导致字体文件缺失 → `Couldn't open file`。MuPDF 及全部 thirdparty 的 C/C++ 本身用
+MSVC 编译是通过的，问题只在资源工程引用了不存在的字体。
+
+**修复：升级到 `mupdf 0.8.0`（上游已修复）**。0.8.0 的 `build.rs`/`msbuild.rs` 在 MSVC 下会：
+1. `remove_libresources_fonts()`：从 `libresources.vcxproj` 中删除 `fonts\{han,droid,noto,sil}\`
+   的所有 bin2coff 引用（仅保留随 crate 发布的 urw base14 字体）；
+2. `patch_nan()`：把 `source/fitz/geometry.c` 中的 `NAN` 替换为 `(0.0/0.0)`，规避 VS2022 将
+   `NAN` 不再视为编译期常量的问题。
+`mupdf-rs` 官方 CI 矩阵已包含 `windows-2022`（每次 push 跑 `cargo test`），可证 0.8.0 在
+windows-2022/MSVC 可编译。本仓库 `mupdf-probe` 已改用 `mupdf = "0.8.0"`（`default-features = false`
++ `base14-fonts`，最小化、快速验证）。
+
 ### CI 验证路径
 `.github/workflows/build-windows.yml`：
 1. `mupdf-probe` job（`runs-on: windows-2022`，`continue-on-error: true`）：临时 crate 依赖
-   `mupdf = "0.4"`，`cargo build --release`，把成败打到日志并上传 `mupdf-build-log` artifact。
-   这是「下一步在 windows-2022 上验证 mupdf MSVC 编译」的入口。
+   `mupdf = "0.8.0"`，`cargo build --release`，把成败打到日志并上传 `mupdf-build-log` artifact。
+   这是「在 windows-2022 上验证 mupdf MSVC 编译」的入口。
 2. `build` job：`cargo build --release` 构建 app、`cargo test -p xaocen-core`，
    将 `target/release/xaocen-rs.exe` 复制到 `crates/app/target/release/` 并上传 artifact。
 
