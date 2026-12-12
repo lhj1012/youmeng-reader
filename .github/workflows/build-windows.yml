@@ -113,10 +113,33 @@ jobs:
         run: |
           Get-ChildItem target/release/youmeng-reader.exe | Format-List Name,Length,FullName
 
-      - name: Upload exe artifact (single exe at zip root)
+      # 把随包附带的 Mesa 软件 OpenGL（llvmpipe）DLL 复制到 exe 同级目录。
+      # Windows 同目录 DLL 先于 System32 加载，于是无 GPU 驱动（仅 OpenGL 1.1）的
+      # RDP/虚拟机也能获得 OpenGL 4.x 的 CPU 渲染能力。
+      - name: Copy Mesa software-OpenGL DLLs next to exe
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "vendor\mesa\x64\opengl32.dll")) {
+            Write-Host "::error::vendor\mesa\x64\opengl32.dll not found"
+            exit 1
+          }
+          if (-not (Test-Path "vendor\mesa\x64\libgallium_wgl.dll")) {
+            Write-Host "::error::vendor\mesa\x64\libgallium_wgl.dll not found"
+            exit 1
+          }
+          Copy-Item vendor\mesa\x64\*.dll target\release\ -Force
+          Write-Host "--- target\release exe + dlls ---"
+          Get-ChildItem target\release\youmeng-reader.exe, target\release\*.dll |
+            Format-Table Name,Length
+
+      - name: Upload exe + Mesa DLLs artifact (all at zip root, same dir)
         uses: actions/upload-artifact@v4
         with:
           name: youmeng-reader-windows
-          # 只上传这一个文件；upload-artifact 会把它放在 artifact zip 的根目录。
-          path: target/release/youmeng-reader.exe
+          # 多文件上传时，upload-artifact 以这些文件的最近公共父目录
+          # (target/release) 为根，故 exe 与 dll 都落在 artifact zip 的根目录、彼此同级。
+          path: |
+            target/release/youmeng-reader.exe
+            target/release/opengl32.dll
+            target/release/libgallium_wgl.dll
           if-no-files-found: error

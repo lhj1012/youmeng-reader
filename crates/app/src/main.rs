@@ -62,6 +62,31 @@ fn install_panic_hook() {
     }));
 }
 
+/// 诊断：检测 exe 同目录是否存在 `opengl32.dll`（Mesa llvmpipe 软件 OpenGL 兜底）。
+///
+/// Windows 同目录 DLL 优先于 System32 加载；若本目录带了 Mesa 的 opengl32.dll，
+/// 即可在无 GPU 驱动（仅 OpenGL 1.1）的 RDP/虚拟机上获得 OpenGL 4.x 的 CPU 渲染。
+fn log_opengl_dll_source() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let local = dir.join("opengl32.dll");
+            if local.is_file() {
+                let size = std::fs::metadata(&local).map(|m| m.len()).unwrap_or(0);
+                log_line(&format!(
+                    "opengl32.dll: LOCAL (exe-dir) {} ({} bytes) — Mesa software GL fallback present",
+                    local.display(),
+                    size
+                ));
+            } else {
+                log_line(&format!(
+                    "opengl32.dll: NOT in exe dir ({}); will use system OpenGL (may be 1.1 / <2.0 on RDP/VM)",
+                    dir.display()
+                ));
+            }
+        }
+    }
+}
+
 /// 写入启动日志：版本、exe 路径、解析出的数据目录、OS、是否 Windows。
 fn write_startup_log() {
     let exe = std::env::current_exe()
@@ -87,6 +112,7 @@ fn write_startup_log() {
 fn real_main() -> anyhow::Result<()> {
     install_panic_hook();
     write_startup_log();
+    log_opengl_dll_source();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
