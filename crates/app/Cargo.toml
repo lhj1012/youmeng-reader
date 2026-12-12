@@ -1,16 +1,16 @@
 [package]
-name = "xaocen-app"
+name = "youmeng-app"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "xaocen-rs"
+name = "youmeng-reader"
 path = "src/main.rs"
 
 [dependencies]
-xaocen-core = { path = "../core", package = "xaocen-core" }
+youmeng-core = { path = "../core", package = "youmeng-core" }
 eframe.workspace = true
 egui.workspace = true
 rfd.workspace = true

@@ -3794,33 +3794,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
-name = "xaocen-app"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "eframe",
- "egui",
- "rfd",
- "serde_json",
- "xaocen-core",
-]
-
-[[package]]
-name = "xaocen-core"
-version = "0.1.0"
-dependencies = [
- "encoding_rs",
- "quick-xml",
- "regex",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "zip",
-]
-
-[[package]]
 name = "xcursor"
 version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3883,6 +3856,33 @@ dependencies = [
  "quote",
  "syn 2.0.119",
  "synstructure 0.13.2",
+]
+
+[[package]]
+name = "youmeng-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "eframe",
+ "egui",
+ "rfd",
+ "serde_json",
+ "youmeng-core",
+]
+
+[[package]]
+name = "youmeng-core"
+version = "0.1.0"
+dependencies = [
+ "encoding_rs",
+ "quick-xml",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "zip",
 ]
 
 [[package]]

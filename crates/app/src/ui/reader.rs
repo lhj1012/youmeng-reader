@@ -6,10 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::text::LayoutJob;
 use egui::{Context, Key};
-use xaocen_core::prefs_ext::{AutoReadPreferences, InputBindings, ReaderCommand, ReaderViewMode};
-use xaocen_core::search_text;
-use xaocen_core::settings::{InfoSlot, ReaderPreferences, TextAlignment, TimeDisplayMode};
-use xaocen_core::store::Store;
+use youmeng_core::prefs_ext::{AutoReadPreferences, InputBindings, ReaderCommand, ReaderViewMode};
+use youmeng_core::search_text;
+use youmeng_core::settings::{InfoSlot, ReaderPreferences, TextAlignment, TimeDisplayMode};
+use youmeng_core::store::Store;
 
 use super::autorea::AutoRead;
 use super::{theme, ReaderSession};
@@ -214,7 +214,7 @@ fn default_fonts_root() -> std::path::PathBuf {
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")))
         .unwrap_or_else(std::env::temp_dir);
-    base.join("xaocen-rs")
+    base.join("youmeng-reader")
 }
 
 /// 分页模式正文渲染（含字距/行高；两端对齐以“撑满宽度”近似）。

@@ -273,7 +273,7 @@ fn now_unix() -> u64 {
 
 /// 从字节导入一份 TXT：检测 → 解码 → 规范化 → 落盘。
 ///
-/// `data_root` 为数据根目录（例如 `~/.local/share/xaocen-rs`），产物写入
+/// `data_root` 为数据根目录（例如 `~/.local/share/youmeng-reader`），产物写入
 /// `<data_root>/books/local_txt/<contentHash>/`。
 pub fn import_txt_bytes(
     bytes: &[u8],
@@ -422,7 +422,7 @@ mod tests {
 
     #[test]
     fn import_writes_normalized_and_manifest() {
-        let dir = std::env::temp_dir().join(format!("xaocen_import_test_{}", now_unix()));
+        let dir = std::env::temp_dir().join(format!("youmeng_import_test_{}", now_unix()));
         let _ = std::fs::remove_dir_all(&dir);
         let text = "第一章 开始\r\n正文内容。\r\n";
         let imp = import_txt_bytes(text.as_bytes(), "sample.txt", &dir).unwrap();

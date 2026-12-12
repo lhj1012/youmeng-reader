@@ -5,9 +5,9 @@
 
 use egui::{Context, FontData, FontDefinitions, FontFamily};
 
-use xaocen_core::prefs_ext::{AutoReadPreferences, ReaderCommand, ReaderViewMode};
-use xaocen_core::settings::{ReaderPreferences, ThemeMode};
-use xaocen_core::store::Store;
+use youmeng_core::prefs_ext::{AutoReadPreferences, ReaderCommand, ReaderViewMode};
+use youmeng_core::settings::{ReaderPreferences, ThemeMode};
+use youmeng_core::store::Store;
 
 use super::{paging, ReaderSession};
 

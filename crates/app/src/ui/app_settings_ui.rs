@@ -2,8 +2,8 @@
 //! AutoRead 速度。均持久化到 `app_settings` KV，改动即时生效。
 
 use egui::{Context, Ui};
-use xaocen_core::prefs_ext::{AutoReadPreferences, InputBindings, ReaderCommand};
-use xaocen_core::settings::ThemeMode;
+use youmeng_core::prefs_ext::{AutoReadPreferences, InputBindings, ReaderCommand};
+use youmeng_core::settings::ThemeMode;
 
 /// 「应用主题」页：system / light / dark。返回是否更改。
 pub fn app_theme_page(ui: &mut Ui, mode: &mut ThemeMode) -> bool {

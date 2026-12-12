@@ -12,7 +12,7 @@
 
 use egui::text::LayoutJob;
 use egui::{Color32, Context, FontId, TextFormat};
-use xaocen_core::settings::ReaderPreferences;
+use youmeng_core::settings::ReaderPreferences;
 
 /// 一页的排版参数（像素）。
 #[derive(Debug, Clone, Copy)]

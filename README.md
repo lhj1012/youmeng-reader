@@ -1,11 +1,11 @@
-# XAOCEN Reader · Rust 重写工程地基（MVP 垂直切片）
+# Youmeng Reader · Rust 重写工程地基（MVP 垂直切片）
 
 把 Flutter 阅读器重写成 Rust 的**工程骨架 + 可运行垂直切片**。当前阶段目标不是完整阅读器，
 而是先把「纯逻辑核心（core）+ egui 前端（app）」的骨架、数据模型、持久化、分页语义和
 Windows 原生构建入口立起来，作为后续逐步替换的工程地基。
 
-- 纯核心逻辑 `xaocen-core` 与 GUI 完全解耦，可单测、可无头运行；
-- 前端 `xaocen-app` 用 egui/eframe 0.29，跑通「书架 → 导入 TXT → 阅读 → Aa 设置实时重排」；
+- 纯核心逻辑 `youmeng-core` 与 GUI 完全解耦，可单测、可无头运行；
+- 前端 `youmeng-app` 用 egui/eframe 0.29，跑通「书架 → 导入 TXT → 阅读 → Aa 设置实时重排」；
 - 提供一份 `windows-2022` 原生 CI，用来验证 MuPDF 能否在 MSVC 下编译（下一步接入 PDF）。
 
 ---
@@ -13,7 +13,7 @@ Windows 原生构建入口立起来，作为后续逐步替换的工程地基。
 ## 1. 工程结构
 
 ```
-/workspace/audit/xaocen-rs/
+/workspace/audit/youmeng-reader/
 ├── Cargo.toml                  # [workspace] members = ["crates/core", "crates/app"]
 ├── .cargo/config.toml          # [resolver] incompatible-rust-versions = "fallback"
 ├── README.md
@@ -31,7 +31,7 @@ Windows 原生构建入口立起来，作为后续逐步替换的工程地基。
 │   │   └── examples/
 │   │       └── mem_probe.rs    # 50 万字符合成书的内存实测
 │   └── app/                    # egui 前端
-│       ├── Cargo.toml          # eframe 0.29 / egui / rfd / xaocen-core / anyhow
+│       ├── Cargo.toml          # eframe 0.29 / egui / rfd / youmeng-core / anyhow
 │       └── src/
 │           ├── main.rs
 │           └── ui/
@@ -45,7 +45,7 @@ Windows 原生构建入口立起来，作为后续逐步替换的工程地基。
 
 ## 2. crate 职责
 
-### `xaocen-core`（纯逻辑）
+### `youmeng-core`（纯逻辑）
 | 模块 | 职责 |
 | --- | --- |
 | `settings` | `ReaderPreferences` 全部字段 + 默认值，serde `#[serde(default)]` 兼容旧 JSON；5 个枚举（对齐/主题/方向/时间/信息槽/常亮）均 `Default`。 |
@@ -55,10 +55,10 @@ Windows 原生构建入口立起来，作为后续逐步替换的工程地基。
 | `book` | `Book` / `Collection` / `TocEntry` 纯数据模型（可 serde）。 |
 | `store` | rusqlite 建 13 张表 + 最小 CRUD（collections / books+documents / progress / preferences / app_settings）。`reader_preferences` 整份 JSON 存一行。 |
 
-### `xaocen-app`（egui 前端）
+### `youmeng-app`（egui 前端）
 | 文件 | 职责 |
 | --- | --- |
-| `ui/mod.rs` | `XaocenApp` 状态机（Shelf/Reader）、`ReaderSession`（持有全文、UTF-16 缓存、分页、页码），`open_book` 与进度写回。 |
+| `ui/mod.rs` | `YoumengApp` 状态机（Shelf/Reader）、`ReaderSession`（持有全文、UTF-16 缓存、分页、页码），`open_book` 与进度写回。 |
 | `ui/bookshelf.rs` | 书架列表（标题 + 作者 + 进度%），「导入 TXT」用 `rfd` 选文件 → 读入 → `store.insert_book` → 刷新。 |
 | `ui/reader.rs` | 载入全文，按字号/行距/段距/边距估算每页容量并 `paginate`；←/→ 与按钮翻页；「第 x/y 页」；返回书架写回进度。 |
 | `ui/settings_panel.rs` | Aa 侧栏：字号/行距/段距/首行缩进/四边距/对齐/主题/配色（含自定义色），改动即时重排。 |
@@ -69,10 +69,10 @@ Windows 原生构建入口立起来，作为后续逐步替换的工程地基。
 ### Linux / 无头开发机
 ```bash
 rustup default stable          # 本机：rustc 1.100.1 (20ddd0171 2026-11-25)
-cd /workspace/audit/xaocen-rs
+cd /workspace/audit/youmeng-reader
 cargo build                    # 构建 core + app（debug）
-cargo test -p xaocen-core      # 运行核心单测
-cargo run --example mem_probe -p xaocen-core --release   # 内存实测
+cargo test -p youmeng-core      # 运行核心单测
+cargo run --example mem_probe -p youmeng-core --release   # 内存实测
 ```
 依赖系统库（egui/glow 链接需要；Debian 13 已验证）：
 ```bash
@@ -80,14 +80,14 @@ apt-get install -y libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
   libgl1-mesa-dev libegl1-mesa-dev libwayland-dev libxrandr-dev libxi-dev \
   libxcursor-dev libxinerama-dev libfontconfig1-dev libfreetype-dev pkg-config
 ```
-> 本机无 display，`cargo run -p xaocen-app` 会因创建窗口失败报错，属正常；本阶段只要求 `cargo build` 通过。
+> 本机无 display，`cargo run -p youmeng-app` 会因创建窗口失败报错，属正常；本阶段只要求 `cargo build` 通过。
 
 ### windows-2022
 ```powershell
 rustup toolchain install stable-x86_64-pc-windows-msvc
 cargo build --release
-cargo test -p xaocen-core
-# 产物：target\release\xaocen-rs.exe
+cargo test -p youmeng-core
+# 产物：target\release\youmeng-reader.exe
 ```
 CI 见 `.github/workflows/build-windows.yml`。
 
@@ -115,12 +115,12 @@ CI 见 `.github/workflows/build-windows.yml`。
 - [ ] **托盘 / 系统菜单 / 全局快捷键**：未做。
 - [ ] 字体选择、书签/高亮、目录跳转、阅读历史/统计等表已建但未接 UI 流程。
 
-## 5. 内存实测（`cargo run --example mem_probe -p xaocen-core --release`）
+## 5. 内存实测（`cargo run --example mem_probe -p youmeng-core --release`）
 
 50 万字符合成 TXT，`ReaderPreferences::default()`，每页 800 码元。真实输出：
 
 ```
-=== xaocen-core mem_probe ===
+=== youmeng-core mem_probe ===
 [mem] baseline           VmRSS=    692 KiB (0.68 MiB)  VmHWM=    692 KiB  VmSize=   2804 KiB
 [mem] after_generate     VmRSS=    808 KiB (0.79 MiB)  VmHWM=   3496 KiB  VmSize=   2804 KiB
 [mem] after_load         VmRSS=   2124 KiB (2.07 MiB)  VmHWM=   3496 KiB  VmSize=   4252 KiB
@@ -188,8 +188,8 @@ windows-2022/MSVC 可编译。本仓库 `mupdf-probe` 已改用 `mupdf = "0.8.0"
 1. `mupdf-probe` job（`runs-on: windows-2022`，`continue-on-error: true`）：临时 crate 依赖
    `mupdf = "0.8.0"`，`cargo build --release`，把成败打到日志并上传 `mupdf-build-log` artifact。
    这是「在 windows-2022 上验证 mupdf MSVC 编译」的入口。
-2. `build` job：`cargo build --release` 构建 app、`cargo test -p xaocen-core`，
-   将 `target/release/xaocen-rs.exe` 复制到 `crates/app/target/release/` 并上传 artifact。
+2. `build` job：`cargo build --release` 构建 app、`cargo test -p youmeng-core`，
+   将 `target/release/youmeng-reader.exe` 复制到 `crates/app/target/release/` 并上传 artifact。
 
 > 本轮运行环境是 chroot、无 GitHub Actions，`workflow` 无法在此触发；文件已按语法写好，作为
 > 在 windows-2022 上跑「MuPDF 原生编译」的第一步。
@@ -229,7 +229,7 @@ windows-2022/MSVC 可编译。本仓库 `mupdf-probe` 已改用 `mupdf = "0.8.0"
 
 **规范化**（`normalize_newlines`）：去开头 BOM(U+FEFF)、`CRLF→LF`、`CR→LF`，**不删除其它字符/空白**。
 
-**产物目录结构**（`data_root = $XDG_DATA_HOME/xaocen-rs` 或 `$HOME/.local/share/xaocen-rs`）：
+**产物目录结构**（`data_root = $XDG_DATA_HOME/youmeng-reader` 或 `$HOME/.local/share/youmeng-reader`）：
 
 ```
 <data_root>/books/
@@ -295,15 +295,15 @@ zip 解包 → `META-INF/container.xml` → OPF（metadata/manifest/spine）→ 
 $ cargo build
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 7.68s
 
-$ cargo test -p xaocen-core
+$ cargo test -p youmeng-core
 running 43 tests
 test result: ok. 43 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
-$ cargo test -p xaocen-app
+$ cargo test -p youmeng-app
 running 5 tests
 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
-$ cargo build -p xaocen-app
+$ cargo build -p youmeng-app
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.51s
 ```
 
@@ -345,7 +345,7 @@ normalized 长度 : 91 码元
   [  51..  55) bold=false italic=true heading=-
 ```
 
-`cargo run --example mem_probe -p xaocen-core --release`（节选）：
+`cargo run --example mem_probe -p youmeng-core --release`（节选）：
 
 ```
 [mem] after_load         VmRSS=   2128 KiB (2.08 MiB)
@@ -361,13 +361,13 @@ VmRSS:    2128 kB
 
 ```bash
 cargo build                       # 编译 workspace
-cargo test -p xaocen-core         # core 单测（43）
-cargo test -p xaocen-app          # app 分页单测（5，无头 egui）
-cargo run --example import_probe -p xaocen-core
-cargo run --example epub_probe -p xaocen-core
-cargo run --example mem_probe -p xaocen-core --release
+cargo test -p youmeng-core         # core 单测（43）
+cargo test -p youmeng-app          # app 分页单测（5，无头 egui）
+cargo run --example import_probe -p youmeng-core
+cargo run --example epub_probe -p youmeng-core
+cargo run --example mem_probe -p youmeng-core --release
 # GUI（需显示环境）：
-cargo run -p xaocen-app
+cargo run -p youmeng-app
 ```
 
 ## 9. 已完成 / 未完成(Todo)
@@ -503,19 +503,19 @@ SelectableLabel），**每本书一行 JSON 持久化**到 `reader_preferences`�
 $ cargo build
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 7.04s      # 无 warning
 
-$ cargo build -p xaocen-app
+$ cargo build -p youmeng-app
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.19s      # 通过
 
-$ cargo test -p xaocen-core
+$ cargo test -p youmeng-core
 running 56 tests
 test result: ok. 56 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
-$ cargo test -p xaocen-app
+$ cargo test -p youmeng-app
 running 8 tests
 test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
-$ cargo run -p xaocen-app --example settings_probe
-=== XAOCEN Reader settings_probe ===
+$ cargo run -p youmeng-app --example settings_probe
+=== Youmeng Reader settings_probe ===
 字段总数: 45
 持久化一致: 45/45
 45/45 设置项持久化一致

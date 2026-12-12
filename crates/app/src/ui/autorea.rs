@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use xaocen_core::prefs_ext::AutoReadPreferences;
+use youmeng_core::prefs_ext::AutoReadPreferences;
 
 pub struct AutoRead {
     pub active: bool,

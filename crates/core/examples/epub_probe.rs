@@ -1,11 +1,11 @@
 //! `epub_probe`：构造一份最小 EPUB（nav + 2 章 + 加粗/斜体 + 图片引用），
 //! 落盘后走 `import_epub_file`，打印书目、章节、样式区间与图片统计。
 //!
-//! 运行：`cargo run --example epub_probe -p xaocen-core`
+//! 运行：`cargo run --example epub_probe -p youmeng-core`
 
 use std::io::{Cursor, Write};
 
-use xaocen_core::import::import_epub_file;
+use youmeng_core::import::import_epub_file;
 use zip::write::SimpleFileOptions;
 
 fn build_epub() -> Vec<u8> {
@@ -73,8 +73,8 @@ fn build_epub() -> Vec<u8> {
 }
 
 fn main() {
-    println!("=== xaocen-core epub_probe ===");
-    let dir = std::env::temp_dir().join("xaocen_epub_probe");
+    println!("=== youmeng-core epub_probe ===");
+    let dir = std::env::temp_dir().join("youmeng_epub_probe");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("mkdir");
 

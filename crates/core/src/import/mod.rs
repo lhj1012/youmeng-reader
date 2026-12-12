@@ -14,4 +14,4 @@ pub use txt::{
 };
 pub use toc_scan::scan_chapters;
 // 注意：`toc_scan::TocEntry` 与 `crate::book::TocEntry`（持久化模型）不同，这里不重导出到 crate 根，
-// 使用方以 `xaocen_core::import::toc_scan::TocEntry` 访问。
+// 使用方以 `youmeng_core::import::toc_scan::TocEntry` 访问。

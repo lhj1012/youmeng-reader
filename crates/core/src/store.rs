@@ -808,7 +808,7 @@ mod tests {
         use rusqlite::Connection;
         // 用一个临时文件库，先建阶段 1 的旧 schema（reader_preferences id=1 单行）。
         let path = std::env::temp_dir().join(format!(
-            "xaocen_mig_test_{}.db",
+            "youmeng_mig_test_{}.db",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);

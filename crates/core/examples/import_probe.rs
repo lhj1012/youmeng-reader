@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use xaocen_core::import::{import_txt_bytes, scan_chapters, DetectedEncoding};
+use youmeng_core::import::{import_txt_bytes, scan_chapters, DetectedEncoding};
 
 const CHAPTERS: usize = 12;
 const TARGET_CHARS_PER_CHAPTER: usize = 8_500; // 12 章 ≈ 10 万字
@@ -72,8 +72,8 @@ fn probe(dir: &PathBuf, label: &str, bytes: &[u8], file_name: &str) {
 }
 
 fn main() {
-    println!("=== xaocen-core import_probe ===");
-    let dir = std::env::temp_dir().join("xaocen_import_probe");
+    println!("=== youmeng-core import_probe ===");
+    let dir = std::env::temp_dir().join("youmeng_import_probe");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create probe dir");
 

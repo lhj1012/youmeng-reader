@@ -6,12 +6,12 @@
 //! 3. 构造 `ReaderPreferences`、按每页 800 码元调用 `paginate` 分页，记录分页后 RSS；
 //! 4. 打印 `/proc/self/status` 的 VmSize / VmHWM / VmRSS。
 //!
-//! 运行：`cargo run --example mem_probe -p xaocen-core --release`
+//! 运行：`cargo run --example mem_probe -p youmeng-core --release`
 
 use std::io::Write;
 
-use xaocen_core::paginate::paginate;
-use xaocen_core::settings::ReaderPreferences;
+use youmeng_core::paginate::paginate;
+use youmeng_core::settings::ReaderPreferences;
 
 const TARGET_CHARS: usize = 500_000;
 const CHARS_PER_PAGE: usize = 800;
@@ -39,7 +39,7 @@ fn print_mem(label: &str) {
 }
 
 fn main() {
-    println!("=== xaocen-core mem_probe ===");
+    println!("=== youmeng-core mem_probe ===");
     print_mem("baseline");
 
     // 1) 合成 50 万字符文本（中文正文，按字符数精确截断）。
@@ -57,7 +57,7 @@ fn main() {
     debug_assert_eq!(synth.chars().count(), TARGET_CHARS);
     let _synth_utf16 = synth.encode_utf16().count();
 
-    let sample_path = std::env::temp_dir().join("xaocen_mem_probe_sample.txt");
+    let sample_path = std::env::temp_dir().join("youmeng_mem_probe_sample.txt");
     {
         let mut f = std::fs::File::create(&sample_path).expect("create sample");
         f.write_all(synth.as_bytes()).expect("write sample");

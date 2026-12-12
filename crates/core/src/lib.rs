@@ -1,4 +1,4 @@
-//! xaocen-core —— 阅读器纯逻辑层（不依赖 GUI，可单测）。
+//! youmeng-core —— 阅读器纯逻辑层（不依赖 GUI，可单测）。
 //!
 //! 模块划分：
 //! - [`settings`]  阅读偏好 `ReaderPreferences`（字段完整对齐设计稿）

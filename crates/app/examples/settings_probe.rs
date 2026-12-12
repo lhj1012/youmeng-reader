@@ -1,10 +1,10 @@
 //! 阶段 2 探针：构造一份「45 字段全部非默认」的 `ReaderPreferences`，经 `reader_preferences`
 //! 表（逐本）序列化存盘再读回，逐字段断言全等，打印「45/45 设置项持久化一致」。
 //!
-//! 运行：`cargo run -p xaocen-app --example settings_probe`
+//! 运行：`cargo run -p youmeng-app --example settings_probe`
 
-use xaocen_core::settings::ReaderPreferences;
-use xaocen_core::store::Store;
+use youmeng_core::settings::ReaderPreferences;
+use youmeng_core::store::Store;
 
 fn main() -> anyhow::Result<()> {
     // 用内存库即可验证「序列化→存表→读回」的完整链路。
@@ -42,7 +42,7 @@ fn main() -> anyhow::Result<()> {
     // 确认是 45 个字段。
     assert_eq!(total, 45, "字段总数应为 45");
 
-    println!("=== XAOCEN Reader settings_probe ===");
+    println!("=== Youmeng Reader settings_probe ===");
     println!("字段总数: {total}");
     println!("持久化一致: {consistent}/{total}");
     if consistent == total {

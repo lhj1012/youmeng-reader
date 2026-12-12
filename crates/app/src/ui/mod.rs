@@ -19,11 +19,11 @@ mod settings_tests;
 
 use std::path::PathBuf;
 
-use xaocen_core::book::Book;
-use xaocen_core::import::toc_scan::{scan_chapters, TocEntry as ScannedTocEntry};
-use xaocen_core::prefs_ext::{AutoReadPreferences, InputBindings, ReaderViewMode};
-use xaocen_core::settings::ReaderPreferences;
-use xaocen_core::store::Store;
+use youmeng_core::book::Book;
+use youmeng_core::import::toc_scan::{scan_chapters, TocEntry as ScannedTocEntry};
+use youmeng_core::prefs_ext::{AutoReadPreferences, InputBindings, ReaderViewMode};
+use youmeng_core::settings::ReaderPreferences;
+use youmeng_core::store::Store;
 
 use paging::PageConfig;
 use settings_panel::SettingsTab;
@@ -70,7 +70,7 @@ pub struct ReaderSession {
     pub show_search: bool,
     pub show_controls: bool,
     pub search_query: String,
-    pub search_hits: Vec<xaocen_core::search::SearchHit>,
+    pub search_hits: Vec<youmeng_core::search::SearchHit>,
     pub settings_tab: SettingsTab,
     /// 本书阅读模式（分页 / 滚动）。
     pub view_mode: ReaderViewMode,
@@ -169,8 +169,8 @@ impl ReaderSession {
         }
         let cfg = PageConfig::from_prefs(prefs, width, height);
         let al = match prefs.text_alignment {
-            xaocen_core::settings::TextAlignment::Left => 0u32,
-            xaocen_core::settings::TextAlignment::Justify => 1u32,
+            youmeng_core::settings::TextAlignment::Left => 0u32,
+            youmeng_core::settings::TextAlignment::Justify => 1u32,
         };
         let sig: LayoutSig = (
             width.to_bits(),
@@ -230,7 +230,7 @@ pub enum SettingsPageTab {
     AutoRead,
 }
 
-pub struct XaocenApp {
+pub struct YoumengApp {
     pub store: Store,
     pub prefs: ReaderPreferences,
     pub screen: Screen,
@@ -242,16 +242,16 @@ pub struct XaocenApp {
     /// 已扫描到的用户字体（`<data_root>/fonts/*.ttf|otf`）。
     pub available_fonts: Vec<String>,
     // ---- 应用级设置（app_settings KV） ----
-    pub app_theme: xaocen_core::settings::ThemeMode,
+    pub app_theme: youmeng_core::settings::ThemeMode,
     pub input_bindings: InputBindings,
     pub auto_read_prefs: AutoReadPreferences,
     pub auto_read: autorea::AutoRead,
     /// 正在录制按键的命令。
-    pub recording_command: Option<xaocen_core::prefs_ext::ReaderCommand>,
+    pub recording_command: Option<youmeng_core::prefs_ext::ReaderCommand>,
     pub settings_page_tab: SettingsPageTab,
 }
 
-impl XaocenApp {
+impl YoumengApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install_cjk_fonts(&cc.egui_ctx);
 
@@ -376,12 +376,12 @@ fn default_data_root() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("xaocen-rs");
+    let dir = base.join("youmeng-reader");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
 
-impl eframe::App for XaocenApp {
+impl eframe::App for YoumengApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // 应用主题即时生效（切换后下一帧即重绘）。
         theme::apply_app_theme(ctx, self.app_theme);
@@ -389,7 +389,7 @@ impl eframe::App for XaocenApp {
         // 全局提示条
         egui::TopBottomPanel::top("global_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("XAOCEN Reader").strong());
+                ui.label(egui::RichText::new("Youmeng Reader").strong());
                 ui.separator();
                 if ui.selectable_label(self.screen == Screen::Settings, "设置").clicked() {
                     self.screen = if self.screen == Screen::Settings {
@@ -468,7 +468,7 @@ impl eframe::App for XaocenApp {
     }
 }
 
-impl XaocenApp {
+impl YoumengApp {
     fn show_settings_screen(&mut self, ctx: &egui::Context) {
         let mut theme_changed = false;
         let mut bindings_changed = false;

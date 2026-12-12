@@ -11,9 +11,9 @@
 //! - 字体只「列出并尝试加载」，真正加载由 `theme::apply_reader_font` 做，失败回退并提示。
 
 use egui::Ui;
-use xaocen_core::palette::ReaderPaletteId;
-use xaocen_core::prefs_ext::ReaderViewMode;
-use xaocen_core::settings::{
+use youmeng_core::palette::ReaderPaletteId;
+use youmeng_core::prefs_ext::ReaderViewMode;
+use youmeng_core::settings::{
     InfoSlot, ReaderPreferences, ScreenAwakeMode, ScreenOrientation, TextAlignment, ThemeMode,
     TimeDisplayMode,
 };

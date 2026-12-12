@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use egui::Context;
-use xaocen_core::book::Book;
-use xaocen_core::store::Store;
+use youmeng_core::book::Book;
+use youmeng_core::store::Store;
 
 /// 渲染书架页；返回被点击打开的书籍 id。
 pub fn show(
@@ -89,7 +89,7 @@ fn import_txt(store: &Store, books: &mut Vec<Book>, toast: &mut Option<String>, 
         .and_then(|s| s.to_str())
         .unwrap_or("unnamed.txt");
 
-    let imp = match xaocen_core::import::import_txt_bytes(&bytes, file_name, data_root) {
+    let imp = match youmeng_core::import::import_txt_bytes(&bytes, file_name, data_root) {
         Ok(v) => v,
         Err(e) => {
             *toast = Some(format!("导入失败: {e}"));
@@ -106,7 +106,7 @@ fn import_txt(store: &Store, books: &mut Vec<Book>, toast: &mut Option<String>, 
     match store.insert_book(None, &title, None, path.to_str(), &imp.normalized_text) {
         Ok(item_id) => {
             // 章节扫描并持久化到 toc_entries。
-            let toc = xaocen_core::import::scan_chapters(&imp.normalized_text);
+            let toc = youmeng_core::import::scan_chapters(&imp.normalized_text);
             let entries: Vec<(String, i64, i64)> = toc
                 .iter()
                 .map(|e| (e.title.clone(), e.level, e.start_char_offset as i64))
@@ -133,7 +133,7 @@ fn import_epub(store: &Store, books: &mut Vec<Book>, toast: &mut Option<String>,
         *toast = Some("已取消导入".to_string());
         return;
     };
-    let imp = match xaocen_core::import::import_epub_file(&path, data_root) {
+    let imp = match youmeng_core::import::import_epub_file(&path, data_root) {
         Ok(v) => v,
         Err(e) => {
             *toast = Some(format!("EPUB 导入失败: {e}"));

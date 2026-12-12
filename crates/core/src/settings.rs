@@ -221,7 +221,7 @@ impl ReaderPreferences {
             light_bg_color: Some(0xffefefef),
             dark_text_color: Some(0xffeeeeee),
             dark_bg_color: Some(0xff101010),
-            background_image_path: Some("/tmp/xaocen_bg.png".to_string()),
+            background_image_path: Some("/tmp/youmeng_bg.png".to_string()),
             background_opacity: 0.75,
             background_image_opacity: 0.5,
             background_overlay_opacity: 0.25,

@@ -94,21 +94,21 @@ jobs:
       - name: cargo build --release
         run: cargo build --release
 
-      - name: cargo test -p xaocen-core
-        run: cargo test -p xaocen-core
+      - name: cargo test -p youmeng-core
+        run: cargo test -p youmeng-core
 
       - name: Stage exe into crates/app/target/release
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path crates/app/target/release | Out-Null
-          Copy-Item -Force target/release/xaocen-rs.exe crates/app/target/release/xaocen-rs.exe
+          Copy-Item -Force target/release/youmeng-reader.exe crates/app/target/release/youmeng-reader.exe
           Get-ChildItem crates/app/target/release
 
       - name: Upload exe artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: xaocen-rs-windows
+          name: youmeng-reader-windows
           path: |
-            target/release/xaocen-rs.exe
-            crates/app/target/release/xaocen-rs.exe
+            target/release/youmeng-reader.exe
+            crates/app/target/release/youmeng-reader.exe
           if-no-files-found: error

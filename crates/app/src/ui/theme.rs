@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use egui::{Color32, Context, FontData, FontDefinitions, FontFamily, FontId};
-use xaocen_core::settings::{ReaderPreferences, ThemeMode};
+use youmeng_core::settings::{ReaderPreferences, ThemeMode};
 
 /// `0xAARRGGBB` -> egui `Color32`。
 pub fn argb_to_color32(v: u32) -> Color32 {
