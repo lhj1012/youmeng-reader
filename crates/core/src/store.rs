@@ -285,12 +285,32 @@ impl Store {
         source_path: Option<&str>,
         content: &str,
     ) -> Result<i64> {
+        self.insert_book_with_format(
+            collection_id,
+            title,
+            author,
+            source_path,
+            content,
+            crate::book::BookFormat::Txt,
+        )
+    }
+
+    /// 插入一本带明确格式的书（TXT / EPUB 等需要全文本的格式），并初始化进度行。
+    pub fn insert_book_with_format(
+        &self,
+        collection_id: Option<i64>,
+        title: &str,
+        author: Option<&str>,
+        source_path: Option<&str>,
+        content: &str,
+        format: crate::book::BookFormat,
+    ) -> Result<i64> {
         let total_chars = content.encode_utf16().count() as i64;
         let ts = now();
         self.conn.execute(
             "INSERT INTO content_items (collection_id, title, author, format, source_path, total_chars, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 'txt', ?4, ?5, ?6, ?6)",
-            params![collection_id, title, author, source_path, total_chars, ts],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![collection_id, title, author, format.as_str(), source_path, total_chars, ts],
         )?;
         let item_id = self.conn.last_insert_rowid();
         let sha = sha256_hex(content.as_bytes());
@@ -298,6 +318,30 @@ impl Store {
             "INSERT INTO content_documents (item_id, content, sha256, created_at) VALUES (?1, ?2, ?3, ?4)",
             params![item_id, content, sha, ts],
         )?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO reading_progress (item_id, locator, percent, updated_at) VALUES (?1, 0, 0, ?2)",
+            params![item_id, ts],
+        )?;
+        Ok(item_id)
+    }
+
+    /// 插入一本 PDF 书：**不写入 normalized 文本**，只记录格式与落盘后的源文件路径。
+    ///
+    /// 页数留作惰性（打开时由 MuPDF 读取），`total_chars` 置 0；阅读进度以页索引表示。
+    pub fn insert_pdf_book(
+        &self,
+        collection_id: Option<i64>,
+        title: &str,
+        author: Option<&str>,
+        source_path: Option<&str>,
+    ) -> Result<i64> {
+        let ts = now();
+        self.conn.execute(
+            "INSERT INTO content_items (collection_id, title, author, format, source_path, total_chars, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'pdf', ?4, 0, ?5, ?5)",
+            params![collection_id, title, author, source_path, ts],
+        )?;
+        let item_id = self.conn.last_insert_rowid();
         self.conn.execute(
             "INSERT OR IGNORE INTO reading_progress (item_id, locator, percent, updated_at) VALUES (?1, 0, 0, ?2)",
             params![item_id, ts],
@@ -573,6 +617,22 @@ impl Store {
             .execute("DELETE FROM reader_bookmarks WHERE id = ?1", params![id])?;
         Ok(())
     }
+
+    // ---------- book images（EPUB 插图资产，按 item 存一条 JSON） ----------
+
+    /// 覆盖保存一本书的插图清单（落盘路径 + 正文偏移 + alt）。
+    pub fn save_book_images(&self, item_id: i64, images: &[crate::book::BookImage]) -> Result<()> {
+        let key = format!("book.images.{item_id}");
+        self.set_app_json(&key, &images)
+    }
+
+    /// 读取一本书的插图清单；无记录返回空向量。
+    pub fn load_book_images(&self, item_id: i64) -> Result<Vec<crate::book::BookImage>> {
+        let key = format!("book.images.{item_id}");
+        Ok(self
+            .get_app_json::<Vec<crate::book::BookImage>>(&key)?
+            .unwrap_or_default())
+    }
 }
 
 #[cfg(test)]
@@ -838,5 +898,63 @@ mod tests {
         store.save_book_preferences(id, &p2).unwrap();
         assert_eq!(store.load_book_preferences(id).unwrap().unwrap().font_size, 12.0);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn inserts_books_with_explicit_format() {
+        use crate::book::BookFormat;
+        let store = Store::open_in_memory().unwrap();
+        let txt = store
+            .insert_book_with_format(None, "T", None, None, "正文", BookFormat::Txt)
+            .unwrap();
+        let epub = store
+            .insert_book_with_format(None, "E", None, Some("/x.epub"), "正文", BookFormat::Epub)
+            .unwrap();
+        let pdf = store
+            .insert_pdf_book(None, "P", Some("作者"), Some("/tmp/books/pdf/h/source.pdf"))
+            .unwrap();
+
+        let books = store.list_books().unwrap();
+        let find = |id: i64| books.iter().find(|b| b.id == id).unwrap().clone();
+        assert_eq!(find(txt).format_kind(), BookFormat::Txt);
+        assert_eq!(find(epub).format_kind(), BookFormat::Epub);
+        let pb = find(pdf);
+        assert_eq!(pb.format_kind(), BookFormat::Pdf);
+        assert_eq!(pb.total_chars, 0, "PDF 不应写入全文本");
+        assert_eq!(pb.author.as_deref(), Some("作者"));
+        // PDF 没有 content_documents，正文读取应为 None（走 PDF 分支，而非文本分支）。
+        assert_eq!(store.get_book_text(pdf).unwrap(), None);
+        // PDF 进度以页索引写入 locator。
+        store.update_progress(pdf, 7, 25.0).unwrap();
+        let books = store.list_books().unwrap();
+        let pb = books.iter().find(|b| b.id == pdf).unwrap();
+        assert_eq!(pb.last_locator, 7);
+        assert_eq!(pb.progress_percent, 25.0);
+    }
+
+    #[test]
+    fn book_images_roundtrip() {
+        use crate::book::BookImage;
+        let store = Store::open_in_memory().unwrap();
+        let id = store.insert_book(None, "配图书", None, None, "abc").unwrap();
+        assert!(store.load_book_images(id).unwrap().is_empty());
+        let imgs = vec![
+            BookImage {
+                text_offset: 0,
+                storage_path: Some("/data/books/epub/h/images/0.png".into()),
+                alt: "封面".into(),
+            },
+            BookImage {
+                text_offset: 12,
+                storage_path: None,
+                alt: "pic.jpg".into(),
+            },
+        ];
+        store.save_book_images(id, &imgs).unwrap();
+        let got = store.load_book_images(id).unwrap();
+        assert_eq!(got, imgs);
+        // 覆盖写（去重、清空）。
+        store.save_book_images(id, &[]).unwrap();
+        assert!(store.load_book_images(id).unwrap().is_empty());
     }
 }

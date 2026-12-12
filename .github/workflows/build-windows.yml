@@ -25,6 +25,7 @@ jobs:
   mupdf-probe:
     name: Verify MuPDF native MSVC build (windows-2022)
     runs-on: windows-2022
+    timeout-minutes: 60
     # 该 job 只是"探测门"：记录 MuPDF 在原生 Windows 上能否编译，失败不阻断主构建。
     continue-on-error: true
     steps:
@@ -85,6 +86,8 @@ jobs:
   build:
     name: Build app + test core/app (windows-2022)
     runs-on: windows-2022
+    # app 默认含 pdf 特性 → build 会编译 MuPDF（C 源码 + bindgen），给足超时。
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 

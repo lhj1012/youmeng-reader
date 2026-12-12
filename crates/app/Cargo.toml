@@ -5,9 +5,24 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+# 库目标：把 UI、PDF 渲染模块暴露给二进制与 examples（pdf_probe）。
+[lib]
+name = "youmeng_app"
+path = "src/lib.rs"
+
 [[bin]]
 name = "youmeng-reader"
 path = "src/main.rs"
+
+[[example]]
+name = "pdf_probe"
+path = "examples/pdf_probe.rs"
+required-features = ["pdf"]
+
+[features]
+# 默认启用 PDF（MuPDF）。`--no-default-features` 时完全剔除 mupdf，验证 feature 隔离。
+default = ["pdf"]
+pdf = ["dep:mupdf"]
 
 [dependencies]
 youmeng-core = { path = "../core", package = "youmeng-core" }
@@ -16,3 +31,24 @@ egui.workspace = true
 rfd.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
+
+# EPUB 插图解码为 RGBA（PNG/JPEG/GIF/WebP/BMP），再上传 egui 纹理显示。
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+] }
+
+# MuPDF 0.8.0：关闭默认 feature，避免连带编译 js/xps/svg/html/tesseract 等重型后端。
+# - `base14-fonts`：内置 Helvetica 等 base14 字体（latin PDF 无需系统字体即可渲染）。
+# - `system-fonts`：通过 fontconfig/font-kit 接入系统字体，提供 CJK 回退（中文 PDF 显示）。
+mupdf = { version = "0.8.0", optional = true, default-features = false, features = [
+    "base14-fonts",
+    "system-fonts",
+] }
+
+[dev-dependencies]
+# 测试中构造最小 EPUB（含 1 张 PNG）用。
+zip = { version = "2", default-features = false, features = ["deflate"] }

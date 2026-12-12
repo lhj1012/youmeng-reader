@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::text::LayoutJob;
 use egui::{Context, Key};
+use youmeng_core::book::BookFormat;
 use youmeng_core::prefs_ext::{AutoReadPreferences, InputBindings, ReaderCommand, ReaderViewMode};
 use youmeng_core::search_text;
 use youmeng_core::settings::{InfoSlot, ReaderPreferences, TextAlignment, TimeDisplayMode};
@@ -40,6 +41,14 @@ pub fn show(
 ) -> ReaderAction {
     let mut action = ReaderAction::None;
     let view_mode_before = sess.view_mode;
+
+    // PDF：Ctrl + 滚轮调整缩放倍率（影响渲染分辨率）。
+    if sess.format.is_pdf() {
+        let scroll = ctx.input(|i| i.raw_scroll_delta.y);
+        if scroll.abs() > 0.01 && ctx.input(|i| i.modifiers.ctrl) {
+            sess.pdf_zoom = (sess.pdf_zoom * (1.0 + scroll * 0.002)).clamp(0.5, 3.0);
+        }
+    }
 
     // 字体选择变化时应用（失败回退默认并提示）。
     if sess.applied_font != prefs.font_id {
@@ -84,6 +93,16 @@ pub fn show(
                 let aa = if auto_read.active { "停止自动阅读" } else { "自动阅读" };
                 if ui.button(aa).clicked() {
                     auto_read.toggle();
+                }
+                if sess.format.is_pdf() {
+                    ui.separator();
+                    if ui.button("－").on_hover_text("缩小 PDF").clicked() {
+                        sess.pdf_zoom = (sess.pdf_zoom - 0.1).clamp(0.5, 3.0);
+                    }
+                    if ui.button("＋").on_hover_text("放大 PDF（Ctrl+滚轮亦可）").clicked() {
+                        sess.pdf_zoom = (sess.pdf_zoom + 0.1).clamp(0.5, 3.0);
+                    }
+                    ui.label(format!("缩放 {}%", (sess.pdf_zoom * 100.0).round() as i32));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(format!(
@@ -184,11 +203,18 @@ pub fn show(
                 h
             };
 
-            if sess.view_mode == ReaderViewMode::Paged {
+            if sess.format.is_pdf() {
+                // PDF：整页光栅化显示（不走文本重排）。
+                render_pdf(ctx, ui, sess, prefs);
+            } else if sess.view_mode == ReaderViewMode::Paged {
                 let avail = ui.available_size();
                 let text_h = (avail.y - bar_h(prefs) - 40.0).max(120.0);
                 sess.ensure_measured(ctx, prefs, avail.x, text_h);
                 render_paged(ui, prefs, sess, fg, full_w);
+                if sess.format == BookFormat::Epub {
+                    let range = sess.pages.get(sess.page_index).copied();
+                    render_epub_images(ctx, ui, sess, prefs, range);
+                }
             } else {
                 render_scroll(ui, prefs, sess, fg);
             }
@@ -272,6 +298,155 @@ fn render_scroll(
                 });
         });
     sess.scroll_offset = out.state.offset.y;
+}
+
+/// PDF 整页渲染分支：按面板尺寸推导 scale、渲染当前页并缓存纹理（只保留当前页）。
+fn render_pdf(ctx: &Context, ui: &mut egui::Ui, sess: &mut ReaderSession, _prefs: &ReaderPreferences) {
+    #[cfg(not(feature = "pdf"))]
+    {
+        let _ = (ctx, sess, _prefs);
+        ui.centered_and_justified(|ui| ui.label("当前构建未启用 PDF 支持（--no-default-features）"));
+    }
+    #[cfg(feature = "pdf")]
+    {
+        let _ = ctx;
+        let avail = ui.available_size();
+        if avail.x <= 8.0 || avail.y <= 8.0 {
+            return;
+        }
+        let idx = sess.page_index;
+        let Some(doc) = sess.pdf.as_ref() else {
+            ui.centered_and_justified(|ui| ui.label("PDF 未加载"));
+            return;
+        };
+        let size = match doc.page_size(idx) {
+            Ok(s) => s,
+            Err(e) => {
+                ui.label(format!("读取页尺寸失败: {e}"));
+                return;
+            }
+        };
+        // 基础 scale：让整页适配可用区域，再乘以手动缩放倍率，最后 clamp 到 0.5–3.0。
+        let base_w = (avail.x - 8.0) / size.width_pt;
+        let base_h = (avail.y - 8.0) / size.height_pt;
+        let base = base_w.min(base_h).max(0.05);
+        let zoom = sess.pdf_zoom.clamp(0.5, 3.0);
+        let scale = (base * zoom).clamp(0.5, 3.0);
+        let key = (idx, scale.to_bits());
+
+        // 缓存策略：只保留当前页当前 scale 的纹理，切页/换 scale 立即驱逐旧纹理。
+        if !sess.pdf_textures.contains_key(&key) {
+            sess.pdf_textures.clear();
+            let render = {
+                let doc = sess.pdf.as_ref().unwrap();
+                crate::pdf::load_page_texture(ctx, doc, idx, scale, format!("pdf_page_{idx}"))
+            };
+            match render {
+                Ok((tex, _w, _h)) => {
+                    sess.pdf_textures.insert(key, tex);
+                }
+                Err(e) => {
+                    ui.label(format!("PDF 渲染失败: {e}"));
+                    return;
+                }
+            }
+        }
+
+        if let Some(tex) = sess.pdf_textures.get(&key) {
+            let ts = tex.size_vec2();
+            let fit = (avail.x / ts.x).min(avail.y / ts.y).min(1.0);
+            let disp = ts * fit;
+            ui.add_space(((avail.y - disp.y) * 0.5).max(0.0) * 0.5);
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Image::new(egui::load::SizedTexture::new(tex.id(), disp)));
+            });
+            ui.label(
+                egui::RichText::new(format!(
+                    "第 {} / {} 页 · 渲染 {:.0}% (scale {:.2})",
+                    idx + 1,
+                    sess.pdf_page_count,
+                    scale * 100.0,
+                    scale
+                ))
+                .size(11.0)
+                .weak(),
+            );
+        }
+    }
+}
+
+/// EPUB 插图：解码当前页范围内的图片并显示（按可用宽度缩放、仅缓存当前页纹理）。
+fn render_epub_images(
+    ctx: &Context,
+    ui: &mut egui::Ui,
+    sess: &mut ReaderSession,
+    prefs: &ReaderPreferences,
+    range: Option<(usize, usize)>,
+) {
+    if sess.epub_images.is_empty() {
+        return;
+    }
+    let (s, e) = range.unwrap_or((0, usize::MAX));
+    // 收集当前页要显示的图片（owned，避免与后面可变借用冲突）。
+    let targets: Vec<(usize, Option<String>, String)> = sess
+        .epub_images
+        .iter()
+        .enumerate()
+        .filter(|(_, img)| img.text_offset >= s && img.text_offset < e.max(s + 1))
+        .map(|(i, img)| (i, img.storage_path.clone(), img.alt.clone()))
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    // 驱逐当前页不再需要的纹理（内存控制）。
+    let keep: std::collections::HashSet<String> = targets
+        .iter()
+        .filter_map(|(_, p, _)| p.clone())
+        .collect();
+    sess.image_textures.retain(|k, _| keep.contains(k));
+
+    let max_w = (ui.available_width()
+        - prefs.padding_left.max(0.0)
+        - prefs.padding_right.max(0.0))
+    .max(40.0);
+    for (i, path, alt) in targets {
+        match path {
+            None => {
+                ui.label(
+                    egui::RichText::new(format!("[图片缺失: {alt}]"))
+                        .italics()
+                        .size(12.0),
+                );
+            }
+            Some(path) => {
+                if !sess.image_textures.contains_key(&path) {
+                    match crate::image_util::load_image_texture(ctx, &path, format!("epub_img_{i}")) {
+                        Ok((tex, _w, _h)) => {
+                            sess.image_textures.insert(path.clone(), tex);
+                        }
+                        Err(err) => {
+                            ui.label(
+                                egui::RichText::new(format!("[图片解码失败: {alt} ({err})]"))
+                                    .italics()
+                                    .size(12.0),
+                            );
+                            continue;
+                        }
+                    }
+                }
+                if let Some(tex) = sess.image_textures.get(&path) {
+                    let ts = tex.size_vec2();
+                    let scale = (max_w / ts.x).min(1.0);
+                    let disp = egui::vec2(ts.x * scale, ts.y * scale);
+                    ui.add_space(6.0);
+                    ui.vertical_centered(|ui| {
+                        ui.add(egui::Image::new(egui::load::SizedTexture::new(tex.id(), disp)));
+                    });
+                    ui.add_space(6.0);
+                }
+            }
+        }
+    }
 }
 
 /// 渲染顶/底信息栏：只显示「开关打开」且「槽位在本行」的条目。

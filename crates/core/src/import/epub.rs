@@ -45,6 +45,12 @@ pub struct EpubImageRef {
     pub src: String,
     /// 解析到 zip 内的绝对路径。
     pub resolved_path: String,
+    /// 该图片在规范化正文中的 UTF-16 码元偏移（对应一个 `\u{FFFC}` 占位符）。
+    #[serde(default)]
+    pub text_offset: usize,
+    /// 落盘后的绝对路径（`books/epub/<hash>/images/<N>.<ext>`）；无二进制/解码失败为 `None`。
+    #[serde(default)]
+    pub storage_path: Option<String>,
 }
 
 /// `manifest.json` 内容。
@@ -59,6 +65,9 @@ pub struct EpubManifest {
     pub chapter_count: usize,
     pub image_count: usize,
     pub style_run_count: usize,
+    /// 落盘后的插图相对路径清单（`images/<N>.<ext>`），供核验资产完整性。
+    #[serde(default)]
+    pub image_files: Vec<String>,
     pub created_at_unix: u64,
 }
 
@@ -199,6 +208,32 @@ fn bytes_to_string(bytes: &[u8]) -> String {
     }
     let (cow, _) = encoding_rs::GB18030.decode_without_bom_handling(bytes);
     cow.into_owned()
+}
+
+/// 推断插图扩展名：优先原始路径后缀，其次按文件头魔数，最后 `bin`。
+fn image_ext(resolved_path: &str, raw: &[u8]) -> String {
+    if let Some(ext) = resolved_path.rsplit('.').next() {
+        let e = ext.to_ascii_lowercase();
+        if matches!(
+            e.as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "tif" | "tiff"
+        ) {
+            return e;
+        }
+    }
+    if raw.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return "png".to_string();
+    }
+    if raw.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "jpg".to_string();
+    }
+    if raw.starts_with(b"GIF8") {
+        return "gif".to_string();
+    }
+    if raw.starts_with(b"RIFF") && raw.len() >= 12 && &raw[8..12] == b"WEBP" {
+        return "webp".to_string();
+    }
+    "bin".to_string()
 }
 
 fn find_rootfile(xml: &str) -> Option<String> {
@@ -475,7 +510,8 @@ fn is_block(name: &str) -> bool {
 struct DocExtract {
     text: String,
     runs: Vec<EpubStyleRun>,
-    images: Vec<String>,
+    /// 图片 `(src, 正文 UTF-16 偏移)`；偏移处正文里写入一个 `\u{FFFC}` 占位符。
+    images: Vec<(String, usize)>,
     /// (local UTF-16 offset, title)
     headings: Vec<(usize, String)>,
 }
@@ -484,7 +520,7 @@ struct Builder {
     out: String,
     unit_len: usize,
     runs: Vec<EpubStyleRun>,
-    images: Vec<String>,
+    images: Vec<(String, usize)>,
     headings: Vec<(usize, String)>,
 }
 
@@ -494,6 +530,17 @@ impl Builder {
             self.out.push('\n');
             self.unit_len += 1;
         }
+    }
+
+    /// 写入一个对象替换符 `\u{FFFC}`（插图占位），返回其 UTF-16 偏移。
+    fn push_placeholder(&mut self) -> usize {
+        // 占位符单独成行，避免嵌入词内影响断行；前后确保换行。
+        self.ensure_newline();
+        let at = self.unit_len;
+        self.out.push('\u{FFFC}');
+        self.unit_len += 1;
+        self.ensure_newline();
+        at
     }
 
     fn push_text(&mut self, raw: &str, bold: bool, italic: bool, heading: Option<u8>) {
@@ -633,7 +680,8 @@ fn extract_html(html: &str) -> DocExtract {
                 "img" => {
                     if !closing {
                         if let Some(src) = get_attr(body, "src") {
-                            b.images.push(src);
+                            let at = b.push_placeholder();
+                            b.images.push((src, at));
                         }
                     }
                 }
@@ -750,6 +798,8 @@ pub fn import_epub_bytes(
     let mut chapters: Vec<EpubChapter> = Vec::new();
     let mut style_runs: Vec<EpubStyleRun> = Vec::new();
     let mut images: Vec<EpubImageRef> = Vec::new();
+    // 去重后的图片二进制 `(zip 内路径, 字节)`，待 output_dir 建好后统一落盘。
+    let mut image_blobs: Vec<(String, Vec<u8>)> = Vec::new();
     let mut spine_docs: Vec<(String, usize)> = Vec::new(); // (path, doc_start_unit)
     let mut spine_count = 0usize;
 
@@ -793,13 +843,23 @@ pub fn import_epub_bytes(
                     heading: r.heading,
                 });
             }
-            // 图片引用
+            // 图片引用（带正文偏移）与图片二进制收集（按 zip 内路径去重）。
             let doc_dir = path_dir(&path);
-            for src in ex.images {
+            for (src, local_off) in ex.images {
+                let resolved_path = resolve_path(&doc_dir, &src);
+                if !image_blobs.iter().any(|(p, _)| p == &resolved_path) {
+                    if let Some(raw) = read_entry(&mut archive, &resolved_path) {
+                        if !raw.is_empty() {
+                            image_blobs.push((resolved_path.clone(), raw));
+                        }
+                    }
+                }
                 images.push(EpubImageRef {
                     chapter_path: path.clone(),
-                    resolved_path: resolve_path(&doc_dir, &src),
                     src,
+                    resolved_path,
+                    text_offset: doc_start + local_off,
+                    storage_path: None,
                 });
             }
         }
@@ -901,6 +961,26 @@ pub fn import_epub_bytes(
     std::fs::create_dir_all(&output_dir)?;
     std::fs::write(output_dir.join("normalized.txt"), normalized_text.as_bytes())?;
 
+    // 5.1) 插图落盘：images/<N>.<ext>，并把绝对路径回填到对应 EpubImageRef.storage_path。
+    let images_dir = output_dir.join("images");
+    let mut image_files: Vec<String> = Vec::new();
+    if !image_blobs.is_empty() {
+        std::fs::create_dir_all(&images_dir)?;
+    }
+    for (idx, (resolved, raw)) in image_blobs.iter().enumerate() {
+        let ext = image_ext(resolved, raw);
+        let file_name = format!("{idx}.{ext}");
+        let dest = images_dir.join(&file_name);
+        std::fs::write(&dest, raw)?;
+        image_files.push(format!("images/{file_name}"));
+        let dest_str = dest.to_string_lossy().into_owned();
+        for img in images.iter_mut() {
+            if &img.resolved_path == resolved {
+                img.storage_path = Some(dest_str.clone());
+            }
+        }
+    }
+
     let manifest = EpubManifest {
         content_hash: content_hash.clone(),
         normalized_hash: normalized_hash.clone(),
@@ -911,6 +991,7 @@ pub fn import_epub_bytes(
         chapter_count: toc.len(),
         image_count: images.len(),
         style_run_count: style_runs.len(),
+        image_files,
         created_at_unix: now_unix(),
     };
     std::fs::write(
@@ -1063,5 +1144,82 @@ mod tests {
         assert_eq!(resolve_path("OEBPS", "chap1.xhtml"), "OEBPS/chap1.xhtml");
         assert_eq!(resolve_path("OEBPS/text", "../images/a.png"), "OEBPS/images/a.png");
         assert_eq!(resolve_path("OEBPS", "chap.xhtml#frag"), "OEBPS/chap.xhtml");
+    }
+
+    /// 一个 1x1 RGB 红色 PNG（69 字节），用于验证插图落盘。
+    const TINY_PNG: [u8; 69] = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8,
+        2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 184, 163, 161,
+        1, 0, 3, 16, 1, 45, 46, 142, 37, 218, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+
+    fn build_epub_with_png() -> Vec<u8> {
+        let mut zw = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opt = SimpleFileOptions::default();
+        let mut put = |name: &str, data: &[u8]| {
+            zw.start_file(name, opt).unwrap();
+            zw.write_all(data).unwrap();
+        };
+        put(
+            "META-INF/container.xml",
+            br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#,
+        );
+        put(
+            "OEBPS/content.opf",
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>图册</dc:title></metadata>
+  <manifest>
+    <item id="c1" href="chap1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="img" href="images/red.png" media-type="image/png"/>
+  </manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#
+                .as_bytes(),
+        );
+        put(
+            "OEBPS/chap1.xhtml",
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>\
+             <h1>带图的一章</h1><p>正文前。</p>\
+             <img src=\"images/red.png\" alt=\"红点\"/>\
+             <p>正文后。</p></body></html>"
+                .as_bytes(),
+        );
+        put("OEBPS/images/red.png", &TINY_PNG);
+        zw.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn writes_epub_image_assets_to_disk() {
+        let bytes = build_epub_with_png();
+        let dir = std::env::temp_dir().join(format!("youmeng_epub_img_{}", now_unix()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let imp = import_epub_bytes(&bytes, "pic.epub", &dir).unwrap();
+
+        // 至少有 1 条图片引用，且带正文偏移（占位符）。
+        assert_eq!(imp.images.len(), 1, "应解析到 1 处图片引用");
+        let img = &imp.images[0];
+        assert!(imp.normalized_text.contains('\u{FFFC}'), "正文应含图片占位符");
+        let storage = img
+            .storage_path
+            .as_deref()
+            .expect("图片应已落盘并记录 storage_path");
+        assert!(
+            std::path::Path::new(storage).exists(),
+            "落盘文件不存在: {storage}"
+        );
+        let raw = std::fs::read(storage).unwrap();
+        assert!(!raw.is_empty(), "落盘图片字节不能为空");
+        assert_eq!(&raw[..4], &[0x89, b'P', b'N', b'G'], "应为 PNG");
+        // manifest 里记录了 image_files。
+        assert_eq!(imp.manifest.image_files.len(), 1);
+        assert!(imp.manifest.image_files[0].starts_with("images/"));
+        // 图片路径位于 books/epub/<hash>/images/ 下。
+        let out = dir.join("books/epub").join(&imp.content_hash);
+        assert!(std::path::Path::new(storage).starts_with(&out));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

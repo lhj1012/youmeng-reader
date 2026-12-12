@@ -62,6 +62,8 @@ pub enum ImportError {
     Decode(String),
     #[error("epub error: {0}")]
     Epub(String),
+    #[error("pdf error: {0}")]
+    Pdf(String),
 }
 
 pub type Result<T> = std::result::Result<T, ImportError>;

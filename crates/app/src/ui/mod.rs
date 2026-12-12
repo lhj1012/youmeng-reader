@@ -17,9 +17,10 @@ pub mod theme;
 #[cfg(test)]
 mod settings_tests;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
-use youmeng_core::book::Book;
+use youmeng_core::book::{Book, BookFormat, BookImage};
 use youmeng_core::import::toc_scan::{scan_chapters, TocEntry as ScannedTocEntry};
 use youmeng_core::prefs_ext::{AutoReadPreferences, InputBindings, ReaderViewMode};
 use youmeng_core::settings::ReaderPreferences;
@@ -81,6 +82,22 @@ pub struct ReaderSession {
     pending_restore: Option<usize>,
     /// 已应用字体（避免每帧重复 set_fonts）。
     applied_font: Option<String>,
+    /// 书籍格式（决定阅读页走文本重排还是 PDF 光栅化）。
+    pub format: BookFormat,
+    /// PDF 总页数（非 PDF 书为 0）。
+    pub pdf_page_count: usize,
+    /// PDF 手动缩放倍率（叠加在「面板宽/页宽」推导出的基础 scale 上，默认 1.0）。
+    pub pdf_zoom: f32,
+    /// 已打开 PDF 文档（`pdf` feature 时才有；按页惰性渲染）。
+    #[cfg(feature = "pdf")]
+    pub pdf: Option<crate::pdf::PdfDoc>,
+    /// PDF 纹理缓存：key = `(page_index, scale_bits)`；只保留当前页，切页驱逐。
+    #[cfg(feature = "pdf")]
+    pub pdf_textures: HashMap<(usize, u32), egui::TextureHandle>,
+    /// EPUB 插图清单（正文偏移 + 落盘路径 + alt）。
+    pub epub_images: Vec<BookImage>,
+    /// EPUB 插图纹理缓存：key = storage_path；只保留当前页用到的图。
+    pub image_textures: HashMap<String, egui::TextureHandle>,
 }
 
 impl ReaderSession {
@@ -114,6 +131,61 @@ impl ReaderSession {
                 None
             },
             applied_font: None,
+            format: BookFormat::Txt,
+            pdf_page_count: 0,
+            pdf_zoom: 1.0,
+            #[cfg(feature = "pdf")]
+            pdf: None,
+            #[cfg(feature = "pdf")]
+            pdf_textures: HashMap::new(),
+            epub_images: Vec::new(),
+            image_textures: HashMap::new(),
+        }
+    }
+
+    /// 构造一个 PDF 阅读会话（`pdf` feature 下可用）。`restore_page` 为 0 基页索引。
+    #[cfg(feature = "pdf")]
+    pub fn new_pdf(
+        book_id: i64,
+        title: String,
+        doc: crate::pdf::PdfDoc,
+        restore_page: usize,
+    ) -> Self {
+        let page_count = doc.page_count();
+        let page_index = if page_count == 0 {
+            0
+        } else {
+            restore_page.min(page_count - 1)
+        };
+        Self {
+            book_id,
+            title,
+            text: String::new(),
+            units: Vec::new(),
+            pages: Vec::new(),
+            page_index,
+            toc: Vec::new(),
+            chapter_starts: Vec::new(),
+            show_settings: false,
+            show_toc: false,
+            show_bookmarks: false,
+            show_search: false,
+            show_controls: true,
+            search_query: String::new(),
+            search_hits: Vec::new(),
+            settings_tab: SettingsTab::Layout,
+            view_mode: ReaderViewMode::Paged,
+            scroll_offset: 0.0,
+            last_layout: None,
+            pending_restore: None,
+            applied_font: None,
+            format: BookFormat::Pdf,
+            pdf_page_count: page_count,
+            pdf_zoom: 1.0,
+            pdf: Some(doc),
+            pdf_textures: HashMap::new(),
+            epub_images: Vec::new(),
+            image_textures: HashMap::new(),
         }
     }
 
@@ -122,11 +194,18 @@ impl ReaderSession {
     }
 
     pub fn page_count(&self) -> usize {
-        self.pages.len()
+        if self.format.is_pdf() {
+            self.pdf_page_count
+        } else {
+            self.pages.len()
+        }
     }
 
     pub fn current_locator(&self) -> usize {
-        if let Some(&(s, _)) = self.pages.get(self.page_index) {
+        if self.format.is_pdf() {
+            // PDF 复用 `locator` 字段存 0 基页索引。
+            self.page_index
+        } else if let Some(&(s, _)) = self.pages.get(self.page_index) {
             s
         } else {
             self.pending_restore.unwrap_or(0)
@@ -134,11 +213,18 @@ impl ReaderSession {
     }
 
     pub fn progress_percent(&self) -> f64 {
-        let total = self.units.len();
-        if total == 0 {
-            0.0
+        if self.format.is_pdf() {
+            if self.pdf_page_count == 0 {
+                return 0.0;
+            }
+            ((self.page_index + 1) as f64 / self.pdf_page_count as f64 * 100.0).clamp(0.0, 100.0)
         } else {
-            (self.current_locator().min(total) as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+            let total = self.units.len();
+            if total == 0 {
+                0.0
+            } else {
+                (self.current_locator().min(total) as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+            }
         }
     }
 
@@ -210,7 +296,11 @@ impl ReaderSession {
     }
 
     pub fn next_page(&mut self) {
-        if self.page_index + 1 < self.pages.len() {
+        if self.format.is_pdf() {
+            if self.page_index + 1 < self.pdf_page_count {
+                self.page_index += 1;
+            }
+        } else if self.page_index + 1 < self.pages.len() {
             self.page_index += 1;
         }
     }
@@ -307,34 +397,67 @@ impl YoumengApp {
     }
 
     fn open_book(&mut self, id: i64) {
-        match self.store.get_book_text(id) {
-            Ok(Some(text)) => {
-                let title = self
-                    .shelf_books
-                    .iter()
-                    .find(|b| b.id == id)
-                    .map(|b| b.title.clone())
-                    .unwrap_or_else(|| format!("书 #{id}"));
-                // 本书偏好：有则用，无则回退全局模板（并写入本书）。
-                let prefs = match self.store.load_book_preferences(id) {
-                    Ok(Some(p)) => p,
-                    _ => {
-                        let base = self.prefs.clone();
-                        let _ = self.store.save_book_preferences(id, &base);
-                        base
+        let Some(book) = self.shelf_books.iter().find(|b| b.id == id).cloned() else {
+            self.toast = Some(format!("书 #{id} 不在书架中"));
+            return;
+        };
+        let format = book.format_kind();
+
+        // 本书偏好：有则用，无则回退全局模板（并写入本书）。
+        let prefs = match self.store.load_book_preferences(id) {
+            Ok(Some(p)) => p,
+            _ => {
+                let base = self.prefs.clone();
+                let _ = self.store.save_book_preferences(id, &base);
+                base
+            }
+        };
+        self.prefs = prefs;
+
+        let restore = self
+            .store
+            .get_progress(id)
+            .ok()
+            .flatten()
+            .map(|(loc, _)| loc)
+            .unwrap_or(0);
+        let view_mode = self.store.load_view_mode(id).unwrap_or_default();
+        if format.is_pdf() {
+            #[cfg(feature = "pdf")]
+            {
+                let src = match book.source_path.clone() {
+                    Some(s) => s,
+                    None => {
+                        self.toast = Some("该 PDF 缺少源文件路径".to_string());
+                        return;
                     }
                 };
-                self.prefs = prefs;
+                match crate::pdf::PdfDoc::open(&src) {
+                    Ok(doc) => {
+                        let title = book.title.clone();
+                        let sess = ReaderSession::new_pdf(id, title.clone(), doc, restore);
+                        self.toast = Some(format!("已打开 PDF《{title}》"));
+                        self.reader = Some(sess);
+                        self.screen = Screen::Reader;
+                    }
+                    Err(e) => self.toast = Some(format!("打开 PDF 失败: {e}")),
+                }
+            }
+            #[cfg(not(feature = "pdf"))]
+            {
+                let _ = restore;
+                self.toast = Some("当前构建未启用 PDF 支持（--no-default-features）".to_string());
+            }
+            return;
+        }
 
-                let restore = self
-                    .store
-                    .get_progress(id)
-                    .ok()
-                    .flatten()
-                    .map(|(loc, _)| loc)
-                    .unwrap_or(0);
+        // 文本类（TXT / EPUB）
+        match self.store.get_book_text(id) {
+            Ok(Some(text)) => {
+                let title = book.title.clone();
                 let mut sess = ReaderSession::new(id, title.clone(), text, restore);
-                sess.view_mode = self.store.load_view_mode(id).unwrap_or_default();
+                sess.format = format;
+                sess.view_mode = view_mode;
                 // 若已持久化目录（例如 EPUB 的 nav/NCX），优先使用它覆盖 TXT 正则扫描结果。
                 if let Ok(entries) = self.store.list_toc_entries(id) {
                     if !entries.is_empty() {
@@ -349,6 +472,10 @@ impl YoumengApp {
                         sess.chapter_starts = toc.iter().map(|e| e.start_char_offset).collect();
                         sess.toc = toc;
                     }
+                }
+                // EPUB 插图清单（落盘资产）随会话加载。
+                if format == BookFormat::Epub {
+                    sess.epub_images = self.store.load_book_images(id).unwrap_or_default();
                 }
                 self.toast = Some(format!("已打开《{title}》"));
                 self.reader = Some(sess);

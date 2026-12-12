@@ -21,7 +21,7 @@ pub mod search;
 pub mod settings;
 pub mod store;
 
-pub use book::{Book, Collection, TocEntry};
+pub use book::{Book, BookFormat, BookImage, Collection, TocEntry};
 pub use locator::Locator;
 pub use paginate::paginate;
 pub use palette::{PaletteColors, ReaderPaletteId};

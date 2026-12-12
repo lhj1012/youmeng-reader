@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use egui::Context;
-use youmeng_core::book::Book;
+use youmeng_core::book::{Book, BookFormat, BookImage};
 use youmeng_core::store::Store;
 
 /// 渲染书架页；返回被点击打开的书籍 id。
@@ -26,6 +26,9 @@ pub fn show(
             }
             if ui.button("导入 EPUB").clicked() {
                 import_epub(store, books, toast, data_root);
+            }
+            if ui.button("导入 PDF").clicked() {
+                import_pdf(store, books, toast, data_root);
             }
             if ui.button("新建书单").clicked() {
                 match store.insert_collection("未命名书单", 0) {
@@ -140,7 +143,14 @@ fn import_epub(store: &Store, books: &mut Vec<Book>, toast: &mut Option<String>,
             return;
         }
     };
-    match store.insert_book(None, &imp.title, imp.author.as_deref(), path.to_str(), &imp.normalized_text) {
+    match store.insert_book_with_format(
+        None,
+        &imp.title,
+        imp.author.as_deref(),
+        path.to_str(),
+        &imp.normalized_text,
+        BookFormat::Epub,
+    ) {
         Ok(item_id) => {
             let entries: Vec<(String, i64, i64)> = imp
                 .chapters
@@ -148,15 +158,65 @@ fn import_epub(store: &Store, books: &mut Vec<Book>, toast: &mut Option<String>,
                 .map(|c| (c.title.clone(), c.level, c.start_char_offset as i64))
                 .collect();
             let _ = store.insert_toc_entries(item_id, &entries);
+            // 插图资产清单（落盘路径 + 正文偏移 + alt）持久化，供阅读页按页加载。
+            let images: Vec<BookImage> = imp
+                .images
+                .iter()
+                .map(|i| BookImage {
+                    text_offset: i.text_offset,
+                    storage_path: i.storage_path.clone(),
+                    alt: i.src.clone(),
+                })
+                .collect();
+            let stored = images
+                .iter()
+                .filter(|i| i.storage_path.is_some())
+                .count();
+            let _ = store.save_book_images(item_id, &images);
             *books = store.list_books().unwrap_or_default();
             *toast = Some(format!(
-                "已导入 EPUB《{}》 {} 章 · {} 码元 · {} 图片",
+                "已导入 EPUB《{}》 {} 章 · {} 码元 · {}/{} 图片落盘",
                 imp.title,
                 imp.chapters.len(),
                 imp.normalized_character_length,
+                stored,
                 imp.images.len()
             ));
         }
         Err(e) => *toast = Some(format!("写入失败: {e}")),
     }
+}
+
+#[cfg(feature = "pdf")]
+fn import_pdf(store: &Store, books: &mut Vec<Book>, toast: &mut Option<String>, data_root: &Path) {
+    let picked = rfd::FileDialog::new()
+        .add_filter("PDF 文档", &["pdf", "PDF"])
+        .pick_file();
+    let Some(path) = picked else {
+        *toast = Some("已取消导入".to_string());
+        return;
+    };
+    let imp = match youmeng_core::import::import_pdf_file(&path, data_root) {
+        Ok(v) => v,
+        Err(e) => {
+            *toast = Some(format!("PDF 导入失败: {e}"));
+            return;
+        }
+    };
+    // 记录复制落盘后的 source.pdf 路径（原文件移动/删除后仍可阅读）。
+    match store.insert_pdf_book(None, &imp.title, None, Some(imp.source_path.as_str())) {
+        Ok(_) => {
+            *books = store.list_books().unwrap_or_default();
+            *toast = Some(format!(
+                "已导入 PDF《{}》 {} 字节 · 页数打开时读取",
+                imp.title, imp.byte_length
+            ));
+        }
+        Err(e) => *toast = Some(format!("写入失败: {e}")),
+    }
+}
+
+#[cfg(not(feature = "pdf"))]
+fn import_pdf(_store: &Store, _books: &mut Vec<Book>, toast: &mut Option<String>, _data_root: &Path) {
+    *toast = Some("当前构建未启用 PDF 支持".to_string());
 }
