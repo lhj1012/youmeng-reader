@@ -359,6 +359,85 @@ impl Store {
             .optional()?;
         Ok(v)
     }
+
+    // ---------- progress（读） ----------
+
+    /// 读取某本书的进度 `(locator, percent)`；无记录返回 `None`。
+    pub fn get_progress(&self, item_id: i64) -> Result<Option<(usize, f64)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT locator, percent FROM reading_progress WHERE item_id = ?1",
+                params![item_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(l, p)| (l.max(0) as usize, p)))
+    }
+
+    // ---------- toc_entries ----------
+
+    /// 覆盖写入一本书的目录：`(title, level, locator)` 列表。
+    pub fn insert_toc_entries(&self, item_id: i64, entries: &[(String, i64, i64)]) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM toc_entries WHERE item_id = ?1",
+            params![item_id],
+        )?;
+        let mut stmt = self.conn.prepare(
+            "INSERT INTO toc_entries (item_id, title, level, locator) VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (title, level, locator) in entries {
+            stmt.execute(params![item_id, title, level, locator])?;
+        }
+        Ok(())
+    }
+
+    /// 读取一本书的目录 `(title, level, locator)`。
+    pub fn list_toc_entries(&self, item_id: i64) -> Result<Vec<(String, i64, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT title, level, locator FROM toc_entries WHERE item_id = ?1 ORDER BY locator, id",
+        )?;
+        let rows = stmt.query_map(params![item_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    // ---------- reader_bookmarks ----------
+
+    pub fn insert_bookmark(
+        &self,
+        item_id: i64,
+        locator: usize,
+        note: Option<&str>,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO reader_bookmarks (item_id, locator, note, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![item_id, locator as i64, note, now()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// 返回 `(id, locator, note)`，按位置排序。
+    pub fn list_bookmarks(&self, item_id: i64) -> Result<Vec<(i64, usize, Option<String>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, locator, note FROM reader_bookmarks WHERE item_id = ?1 ORDER BY locator, id",
+        )?;
+        let rows = stmt.query_map(params![item_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?.max(0) as usize,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn delete_bookmark(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM reader_bookmarks WHERE id = ?1", params![id])?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -454,5 +533,44 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn toc_progress_and_bookmarks_crud() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store
+            .insert_book(None, "书", None, None, "第一章\n正文\n第二章\n正文")
+            .unwrap();
+
+        // 进度读回
+        assert_eq!(store.get_progress(id).unwrap(), Some((0, 0.0)));
+        store.update_progress(id, 5, 33.0).unwrap();
+        assert_eq!(store.get_progress(id).unwrap(), Some((5, 33.0)));
+
+        // 目录覆盖写入 + 读取
+        let toc = vec![
+            ("第一章".to_string(), 1i64, 0i64),
+            ("第二章".to_string(), 1i64, 4i64),
+        ];
+        store.insert_toc_entries(id, &toc).unwrap();
+        let got = store.list_toc_entries(id).unwrap();
+        assert_eq!(got, toc);
+        // 再次写入应覆盖而非累加
+        store
+            .insert_toc_entries(id, &[("新章".to_string(), 0i64, 0i64)])
+            .unwrap();
+        assert_eq!(store.list_toc_entries(id).unwrap().len(), 1);
+
+        // 书签增删
+        let b1 = store.insert_bookmark(id, 4, Some("记号")).unwrap();
+        let b2 = store.insert_bookmark(id, 8, None).unwrap();
+        let marks = store.list_bookmarks(id).unwrap();
+        assert_eq!(marks.len(), 2);
+        assert_eq!(marks[0].1, 4);
+        assert_eq!(marks[0].2.as_deref(), Some("记号"));
+        store.delete_bookmark(b1).unwrap();
+        let marks = store.list_bookmarks(id).unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].0, b2);
     }
 }

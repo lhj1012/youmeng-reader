@@ -1,4 +1,7 @@
-//! 书架页：列出书籍（标题 + 作者 + 进度%），「导入 TXT」用 rfd 选文件。
+//! 书架页：列出书籍（标题 + 作者 + 进度%），「导入 TXT」走完整导入链路
+//! （编码检测→规范化→落盘→入库→章节持久化）。
+
+use std::path::Path;
 
 use egui::Context;
 use xaocen_core::book::Book;
@@ -10,6 +13,7 @@ pub fn show(
     store: &Store,
     books: &mut Vec<Book>,
     toast: &mut Option<String>,
+    data_root: &Path,
 ) -> Option<i64> {
     let mut open_id = None;
 
@@ -18,7 +22,10 @@ pub fn show(
             ui.heading("书架");
             ui.separator();
             if ui.button("导入 TXT").clicked() {
-                import_txt(store, books, toast);
+                import_txt(store, books, toast, data_root);
+            }
+            if ui.button("导入 EPUB").clicked() {
+                import_epub(store, books, toast, data_root);
             }
             if ui.button("新建书单").clicked() {
                 match store.insert_collection("未命名书单", 0) {
@@ -62,7 +69,7 @@ fn book_row_text(b: &Book) -> String {
     format!("{}   ·   {}    —    {:.1}%", b.title, author, b.progress_percent)
 }
 
-fn import_txt(store: &Store, books: &mut Vec<Book>, toast: &mut Option<String>) {
+fn import_txt(store: &Store, books: &mut Vec<Book>, toast: &mut Option<String>, data_root: &Path) {
     let picked = rfd::FileDialog::new()
         .add_filter("文本文件", &["txt", "TXT"])
         .pick_file();
@@ -70,25 +77,86 @@ fn import_txt(store: &Store, books: &mut Vec<Book>, toast: &mut Option<String>) 
         *toast = Some("已取消导入".to_string());
         return;
     };
-    match std::fs::read_to_string(&path) {
-        Ok(content) => {
-            let title = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("未命名")
-                .to_string();
-            match store.insert_book(None, &title, None, path.to_str(), &content) {
-                Ok(_id) => {
-                    *books = store.list_books().unwrap_or_default();
-                    *toast = Some(format!(
-                        "已导入《{}》（{} 字符）",
-                        title,
-                        content.chars().count()
-                    ));
-                }
-                Err(e) => *toast = Some(format!("写入失败: {e}")),
-            }
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            *toast = Some(format!("读取失败: {e}"));
+            return;
         }
-        Err(e) => *toast = Some(format!("读取失败: {e}")),
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unnamed.txt");
+
+    let imp = match xaocen_core::import::import_txt_bytes(&bytes, file_name, data_root) {
+        Ok(v) => v,
+        Err(e) => {
+            *toast = Some(format!("导入失败: {e}"));
+            return;
+        }
+    };
+
+    let title = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("未命名")
+        .to_string();
+
+    match store.insert_book(None, &title, None, path.to_str(), &imp.normalized_text) {
+        Ok(item_id) => {
+            // 章节扫描并持久化到 toc_entries。
+            let toc = xaocen_core::import::scan_chapters(&imp.normalized_text);
+            let entries: Vec<(String, i64, i64)> = toc
+                .iter()
+                .map(|e| (e.title.clone(), e.level, e.start_char_offset as i64))
+                .collect();
+            let _ = store.insert_toc_entries(item_id, &entries);
+            *books = store.list_books().unwrap_or_default();
+            *toast = Some(format!(
+                "已导入《{}》 编码={} · {} 码元 · {} 章",
+                title,
+                imp.detected_encoding,
+                imp.normalized_character_length,
+                toc.len()
+            ));
+        }
+        Err(e) => *toast = Some(format!("写入失败: {e}")),
+    }
+}
+
+fn import_epub(store: &Store, books: &mut Vec<Book>, toast: &mut Option<String>, data_root: &Path) {
+    let picked = rfd::FileDialog::new()
+        .add_filter("EPUB 电子书", &["epub", "EPUB"])
+        .pick_file();
+    let Some(path) = picked else {
+        *toast = Some("已取消导入".to_string());
+        return;
+    };
+    let imp = match xaocen_core::import::import_epub_file(&path, data_root) {
+        Ok(v) => v,
+        Err(e) => {
+            *toast = Some(format!("EPUB 导入失败: {e}"));
+            return;
+        }
+    };
+    match store.insert_book(None, &imp.title, imp.author.as_deref(), path.to_str(), &imp.normalized_text) {
+        Ok(item_id) => {
+            let entries: Vec<(String, i64, i64)> = imp
+                .chapters
+                .iter()
+                .map(|c| (c.title.clone(), c.level, c.start_char_offset as i64))
+                .collect();
+            let _ = store.insert_toc_entries(item_id, &entries);
+            *books = store.list_books().unwrap_or_default();
+            *toast = Some(format!(
+                "已导入 EPUB《{}》 {} 章 · {} 码元 · {} 图片",
+                imp.title,
+                imp.chapters.len(),
+                imp.normalized_character_length,
+                imp.images.len()
+            ));
+        }
+        Err(e) => *toast = Some(format!("写入失败: {e}")),
     }
 }

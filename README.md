@@ -181,3 +181,193 @@ linker）环境验证**，这正是 CI 中独立 `mupdf-probe` job 的用途。
 - egui 无原生「两端对齐(two-sided justify)」，`TextAlignment::Justify` 目前仅以占满宽度近似。
 - 首次 `cargo build` 会编译 bundled SQLite（`libsqlite3-sys`）与大量 egui 依赖，耗时较长。
 - `reader_preferences` 采用整份 JSON 单行存储（简化），未做列级迁移。
+
+---
+
+# 阶段 1：完整阅读核心（TXT 导入 · 章节 · 真实字体分页 · 进度 · 目录 · 书签 · 搜索 · EPUB）
+
+阶段 0 的 20 个单测全部保留、未破坏；阶段 1 新增模块与能力如下。
+
+## 1. 新增模块
+
+| 文件 | 职责 |
+|---|---|
+| `crates/core/src/import/txt.rs` | TXT 编码检测（BOM/严格 UTF-8/GB18030 候选）→ 解码 → 规范化 → 落盘 `normalized.txt`+`manifest.json` |
+| `crates/core/src/import/toc_scan.rs` | TXT 章节扫描（单遍正则，UTF-16 偏移，相邻去重） |
+| `crates/core/src/import/epub.rs` | EPUB 导入（zip 解包 → container/OPF → spine 正文 → styleRuns/图片 → nav/NCX 目录） |
+| `crates/core/src/search.rs` | 当前书全文子串搜索（UTF-16 偏移 + 片段，ASCII 忽略大小写） |
+| `crates/app/src/ui/paging.rs` | 真实字体测量行粒度分页（egui `Galley`） |
+| `crates/core/examples/import_probe.rs` | ~10 万字 UTF-8 / GB18030 双样本导入 + 章节扫描探针 |
+| `crates/core/examples/epub_probe.rs` | 最小 EPUB 构造并导入的探针 |
+
+依赖新增（`crates/core`）：`encoding_rs 0.8`、`regex 1`、`zip 2`（仅 deflate）、`quick-xml 0.41`。
+
+## 2. TXT 导入全链路
+
+**编码判定顺序**（`detect_and_decode`）：
+1. BOM：`EF BB BF`→UTF-8、`FF FE`→UTF-16LE、`FE FF`→UTF-16BE（剥离 BOM 后解码）；
+2. 严格 UTF-8：全量 `std::str::from_utf8` 成功即 UTF-8；
+3. GB18030 候选：采样前 64 KiB，`encoding_rs::GB18030` 解码，要求「非替换符比例 ≥ 0.98」且「双字节配对比率 ≥ 0.85」；
+4. 否则 `Unknown`，**导入直接报错，绝不静默回退系统默认编码**。
+
+**规范化**（`normalize_newlines`）：去开头 BOM(U+FEFF)、`CRLF→LF`、`CR→LF`，**不删除其它字符/空白**。
+
+**产物目录结构**（`data_root = $XDG_DATA_HOME/xaocen-rs` 或 `$HOME/.local/share/xaocen-rs`）：
+
+```
+<data_root>/books/
+├── local_txt/<contentHash>/          # contentHash = sha256(源字节)
+│   ├── normalized.txt                # UTF-8 无 BOM，LF 换行
+│   └── manifest.json                 # 见下
+└── epub/<contentHash>/
+    ├── normalized.txt
+    └── manifest.json
+```
+
+`manifest.json`（TXT）示例（实测输出）：
+
+```json
+{
+  "content_hash": "251799f26f899ebbb6a56344a3f0ed6e73b6b75bf6f53a9c5bea8bfd99c52479",
+  "normalized_hash": "251799f26f899ebbb6a56344a3f0ed6e73b6b75bf6f53a9c5bea8bfd99c52479",
+  "normalized_character_length": 102338,
+  "detected_encoding": "utf-8",
+  "original_file_name": "probe_utf8.txt",
+  "original_byte_length": 304062,
+  "normalized_byte_length": 304062,
+  "created_at_unix": 1797102951
+}
+```
+
+> 注意：同一本书的 UTF-8 与 GB18030 版本 `content_hash` 不同（源字节不同，分目录），但 `normalized_hash` 相同（规范化后文本一致），这正确表达了「同内容不同编码」的语义。
+
+## 3. 章节扫描（`scan_chapters`）
+
+- 单遍逐行扫描，按 UTF-16 码元累计行首偏移；
+- 锚定行首的正则：`第X章/卷/节/回/部`、`卷X`（X 支持中文数字与阿拉伯数字）、`楔子/序章/序言/前言/后记/尾声/番外/终章`；
+- 标题行 ≤ 50 字符，超长视作正文段落，避免「第三章的内容……」误判；
+- 相邻去重：行距 ≤ 3 且章号关键字相同者只保留第一处；
+- 输出 `Vec<TocEntry{ title, start_char_offset(UTF-16), level }>`，`卷/部→level 0`，其余 `level 1`。
+
+## 4. 真实字体测量分页（`paging::paginate_measured`）
+
+- 用 `ctx.fonts(|f| f.layout_job(job))` 得到 `Galley`，遍历 `galley.rows`（软换行 + 硬换行）；
+- 每行按其行高贪心装入「可用高度 = 页高 − 上/下边距」；超出则在**行首另起一页**——页边界永远落在行尾；
+- 行区间经「字符索引 → UTF-16 前缀表」映射，**不会劈开 surrogate pair**；
+- 章节标题段落首行是**强制分页点**（`chapter_starts`），保证「章节起始是合法分页点」；
+- 支持首行缩进（按空格宽度换算）、段间距；页宽考虑左右边距、行高由字号×行高倍数决定；
+- 返回连续的 `(start, end)` UTF-16 码元区间，覆盖 `[0, 全文长度]`；
+- core 的估算 `paginate` 保留为无 GUI 后备。
+
+## 5. 进度 / 目录 / 书签 / 搜索（app + store）
+
+- **进度持久化**：翻页/返回时把当前页 `absolute_char_offset`(UTF-16) 与百分比写回 `reading_progress`；打开书时读回并 `page_index_for_locator` 恢复到该偏移所在页；
+- **目录面板**：阅读页「目录」按钮；点击跳转到章节 `start_char_offset` 所在页；
+- **书签**：增/删/跳转，存 `reader_bookmarks`；
+- **搜索**：当前书全文子串搜索，返回命中片段与 UTF-16 偏移，点击跳转。
+
+## 6. EPUB 导入（`import_epub_bytes` / `import_epub_file`）
+
+zip 解包 → `META-INF/container.xml` → OPF（metadata/manifest/spine）→ 逐 spine XHTML 用标签剥离抽正文 + `styleRuns(bold/italic/heading)` + 图片引用；各 spine 文本以 `\n\n` 拼接为 normalized text；章节优先取 EPUB3 `nav`，其次 `toc.ncx`（NCX），再回退文档内 `<h1>..<h6>`。产物落盘 `books/epub/<hash>/`。
+
+> 已知边界（见 Todo）：EPUB 的图片只**记录引用**（`resolved_path`），未把图片二进制解包落盘；复杂 CSS/脚注/表格未做精细排版。
+
+## 7. 验收真实输出
+
+```
+$ cargo build
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 7.68s
+
+$ cargo test -p xaocen-core
+running 43 tests
+test result: ok. 43 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+$ cargo test -p xaocen-app
+running 5 tests
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+$ cargo build -p xaocen-app
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.51s
+```
+
+`cargo run --example import_probe`（节选）：
+
+```
+合成原文字符数      : 102338 chars
+===== UTF-8 样本 =====
+检测编码            : utf-8
+normalized 长度     : 102338 码元 (UTF-16) / 102338 chars / 304062 字节
+章节数              : 12
+前 3 章：
+  - [level 1] 偏移 0       《第一章 初见》
+  - [level 1] 偏移 8528    《第二章 风起》
+  - [level 1] 偏移 17056   《第三章 夜行》
+===== GB18030 样本 =====
+检测编码            : gb18030
+normalized 长度     : 102338 码元 (UTF-16) / 102338 chars / 304062 字节
+章节数              : 12
+一致性校验通过：UTF-8 与 GB18030 的 normalized 文本与长度完全一致。
+```
+
+`cargo run --example epub_probe`（节选）：
+
+```
+书名            : 风起长安
+作者            : Some("无名氏")
+spine 文档数    : 2
+normalized 长度 : 91 码元
+章节数          : 2
+样式区间数      : 4
+图片引用数      : 1
+章节：
+  - [level 1] 偏移 0      《第一章 入城》
+  - [level 1] 偏移 59     《第二章 夜宴》
+样式区间（前 6 条）：
+  [   0..   6) bold=false italic=false heading=h1
+  [  40..  43) bold=true italic=false heading=-
+  [  51..  55) bold=false italic=true heading=-
+```
+
+`cargo run --example mem_probe -p xaocen-core --release`（节选）：
+
+```
+[mem] after_load         VmRSS=   2128 KiB (2.08 MiB)
+[mem] after_paginate     VmRSS=   2128 KiB (2.08 MiB)
+UTF-16 码元数    : 500000
+页数             : 625
+VmRSS:    2128 kB
+```
+
+> 50 万字符全书加载与分页后 RSS ≈ 2.08 MiB，仍为个位数 MiB。
+
+## 8. 运行方式
+
+```bash
+cargo build                       # 编译 workspace
+cargo test -p xaocen-core         # core 单测（43）
+cargo test -p xaocen-app          # app 分页单测（5，无头 egui）
+cargo run --example import_probe -p xaocen-core
+cargo run --example epub_probe -p xaocen-core
+cargo run --example mem_probe -p xaocen-core --release
+# GUI（需显示环境）：
+cargo run -p xaocen-app
+```
+
+## 9. 已完成 / 未完成(Todo)
+
+**已完成（1~5 核心 + 6~8 尽力项）**
+- [x] 1. TXT 导入全链路：BOM/严格 UTF-8/GB18030 检测、规范化、`normalized.txt`+`manifest.json`、`books/local_txt/<hash>/` 落盘；UTF-8 / GB18030 中文样本单测通过。
+- [x] 2. TXT 章节扫描 → 目录：`第X章/卷/节/回/部`、`卷X`、特殊章名，UTF-16 偏移，单遍 + 相邻去重；偏移正确性单测通过。
+- [x] 3. 真实字体测量行粒度分页：`Galley` 行粒度，行尾断页、不劈 surrogate、章节强制分页点；core 估算分页保留为后备。
+- [x] 4. 进度持久化：`reading_progress` 写回 + 重开恢复到偏移所在页 + 「第 x/y 页 · 百分比」。
+- [x] 5. 目录面板：打开目录、点击跳转章节起始。
+- [x] 6. EPUB 导入（功能最小实现）：container/OPF/spine 正文 + styleRuns(bold/italic/heading) + 图片引用 + nav/NCX 目录，落盘 `books/epub/<hash>/`。
+- [x] 7. 书签：增/删/跳转，存 `reader_bookmarks`。
+- [x] 8. 全文子串搜索：命中 + 片段 + 跳转。
+
+**Todo（后续阶段）**
+- [ ] EPUB 图片二进制解包落盘与显示（当前只记录 `resolved_path` 引用）。
+- [ ] EPUB 复杂排版：CSS 样式、脚注、表格、多级 nav 精确到锚点。
+- [ ] GUI 端真实渲染与交互回归（本机无显示，仅 `cargo build` 验证；分页以无头 egui 单测覆盖）。
+- [ ] `paged_layout_engine` 的 Flutter↔Rust 逐页对拍（需要 Flutter 侧产物）。
+- [ ] 大文件流式分页/懒加载（当前全书驻留内存，RSS 已很低但仍在量级上）。
