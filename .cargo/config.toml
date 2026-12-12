@@ -1,0 +1,4 @@
+# 允许在 MSRV 不满足时回退，而不是直接拒绝解析依赖。
+# 该选项由较新的 cargo 提供（本机 cargo 1.100.1 支持）。
+[resolver]
+incompatible-rust-versions = "fallback"

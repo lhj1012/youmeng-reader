@@ -1,0 +1,17 @@
+[package]
+name = "xaocen-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "xaocen-rs"
+path = "src/main.rs"
+
+[dependencies]
+xaocen-core = { path = "../core", package = "xaocen-core" }
+eframe.workspace = true
+egui.workspace = true
+rfd.workspace = true
+anyhow.workspace = true

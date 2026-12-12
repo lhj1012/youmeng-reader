@@ -1,0 +1,106 @@
+name: build-windows
+
+# windows-2022 原生构建：
+#   1) 单独一个 job 验证 MuPDF 能否在 Windows 原生（MSVC）编译通过，输出成败与日志；
+#   2) 主 job 用 cargo build --release 构建 app、cargo test -p core，并产出 exe artifact。
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  mupdf-probe:
+    name: Verify MuPDF native MSVC build (windows-2022)
+    runs-on: windows-2022
+    # 该 job 只是"探测门"：记录 MuPDF 在原生 Windows 上能否编译，失败不阻断主构建。
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Show toolchain
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Create temp crate depending on mupdf = "0.4"
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "mupdf_probe"
+          New-Item -ItemType Directory -Force -Path (Join-Path $dir "src") | Out-Null
+          @'
+          [package]
+          name = "mupdf_probe"
+          version = "0.1.0"
+          edition = "2021"
+          rust-version = "1.80"
+
+          [dependencies]
+          mupdf = "0.4"
+          '@ -replace '^          ', '' | Set-Content -Encoding utf8 (Join-Path $dir "Cargo.toml")
+          @'
+          fn main() {
+              let _ctx = mupdf::Context::get();
+              println!("mupdf linked ok");
+          }
+          '@ -replace '^          ', '' | Set-Content -Encoding utf8 (Join-Path $dir "src\main.rs")
+          Get-Content (Join-Path $dir "Cargo.toml")
+
+      - name: cargo build --release (mupdf)
+        shell: pwsh
+        working-directory: ${{ runner.temp }}\mupdf_probe
+        run: |
+          cargo build --release 2>&1 | Tee-Object -FilePath mupdf_build.log
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::MuPDF FAILED to build natively on windows-2022 (MSVC). See uploaded log."
+            exit $LASTEXITCODE
+          }
+          Write-Host "::notice::MuPDF built OK on windows-2022 (MSVC)"
+
+      - name: Upload MuPDF build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mupdf-build-log
+          path: ${{ runner.temp }}\mupdf_probe\mupdf_build.log
+          if-no-files-found: warn
+
+  build:
+    name: Build app + test core (windows-2022)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo build --release
+        run: cargo build --release
+
+      - name: cargo test -p xaocen-core
+        run: cargo test -p xaocen-core
+
+      - name: Stage exe into crates/app/target/release
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path crates/app/target/release | Out-Null
+          Copy-Item -Force target/release/xaocen-rs.exe crates/app/target/release/xaocen-rs.exe
+          Get-ChildItem crates/app/target/release
+
+      - name: Upload exe artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xaocen-rs-windows
+          path: |
+            target/release/xaocen-rs.exe
+            crates/app/target/release/xaocen-rs.exe
+          if-no-files-found: error
