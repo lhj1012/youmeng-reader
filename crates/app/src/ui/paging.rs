@@ -209,6 +209,7 @@ fn layout_flat(
 
     let mut rows: Vec<Flat> = Vec::new();
     let mut para_start_units = 0usize;
+    let para_total = text.split('\n').count();
 
     for (para_index, p) in text.split('\n').enumerate() {
         let _ = para_index;
@@ -257,7 +258,7 @@ fn layout_flat(
         }
 
         // 段间距附加到本段最后一行的高度上（分页与渲染共用同一套高度）。最后一段不加。
-        if para_index + 1 < text.split('\n').count() && cfg.paragraph_spacing > 0.0 {
+        if para_index + 1 < para_total && cfg.paragraph_spacing > 0.0 {
             if let Some(Flat::Text { height, .. }) = rows.last_mut() {
                 *height += cfg.paragraph_spacing;
             }
