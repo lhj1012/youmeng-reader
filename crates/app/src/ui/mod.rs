@@ -52,6 +52,24 @@ type LayoutSig = (
     u32,
 );
 
+/// 由排版参数与尺寸构造布局签名（任一变化即触发重排）。
+fn layout_sig(cfg: &PageConfig, width: f32, height: f32, alignment: u32) -> LayoutSig {
+    (
+        width.to_bits(),
+        height.to_bits(),
+        cfg.font_size.to_bits(),
+        cfg.line_height.to_bits(),
+        cfg.paragraph_spacing.to_bits(),
+        cfg.first_line_indent.to_bits(),
+        cfg.padding_left.to_bits(),
+        cfg.padding_right.to_bits(),
+        cfg.padding_top.to_bits(),
+        cfg.padding_bottom.to_bits(),
+        cfg.letter_spacing.to_bits(),
+        alignment,
+    )
+}
+
 /// 一次阅读会话：持有全文、UTF-16 码元缓存、章节目录、当前测量分页与页码。
 pub struct ReaderSession {
     pub book_id: i64,
@@ -60,6 +78,8 @@ pub struct ReaderSession {
     pub units: Vec<u16>,
     /// 测量分页的 UTF-16 区间 `(start, end)`（首帧渲染时填充）。
     pub pages: Vec<(usize, usize)>,
+    /// 与 `pages` 一一对应的页元素序列（文本行 + 图片块，图片块行内混排）。
+    pub page_layouts: Vec<paging::PageLayout>,
     pub page_index: usize,
     /// 章节目录（来自 `scan_chapters`）。
     pub toc: Vec<ScannedTocEntry>,
@@ -98,6 +118,10 @@ pub struct ReaderSession {
     pub epub_images: Vec<BookImage>,
     /// EPUB 插图纹理缓存：key = storage_path；只保留当前页用到的图。
     pub image_textures: HashMap<String, egui::TextureHandle>,
+    /// 滚动模式整本的扁平元素序列（行内混排；懒加载视口附近图片）。
+    pub scroll_elements: Vec<paging::PageElement>,
+    /// 滚动模式布局签名（prefs/宽度变化即重建）。
+    scroll_sig: Option<LayoutSig>,
 }
 
 impl ReaderSession {
@@ -140,6 +164,9 @@ impl ReaderSession {
             pdf_textures: HashMap::new(),
             epub_images: Vec::new(),
             image_textures: HashMap::new(),
+            page_layouts: Vec::new(),
+            scroll_elements: Vec::new(),
+            scroll_sig: None,
         }
     }
 
@@ -186,6 +213,9 @@ impl ReaderSession {
             pdf_textures: HashMap::new(),
             epub_images: Vec::new(),
             image_textures: HashMap::new(),
+            page_layouts: Vec::new(),
+            scroll_elements: Vec::new(),
+            scroll_sig: None,
         }
     }
 
@@ -259,20 +289,7 @@ impl ReaderSession {
             youmeng_core::settings::TextAlignment::Left => 0u32,
             youmeng_core::settings::TextAlignment::Justify => 1u32,
         };
-        let sig: LayoutSig = (
-            width.to_bits(),
-            height.to_bits(),
-            cfg.font_size.to_bits(),
-            cfg.line_height.to_bits(),
-            cfg.paragraph_spacing.to_bits(),
-            cfg.first_line_indent.to_bits(),
-            cfg.padding_left.to_bits(),
-            cfg.padding_right.to_bits(),
-            cfg.padding_top.to_bits(),
-            cfg.padding_bottom.to_bits(),
-            cfg.letter_spacing.to_bits(),
-            al,
-        );
+        let sig = layout_sig(&cfg, width, height, al);
         if self.last_layout == Some(sig) {
             return;
         }
@@ -281,10 +298,63 @@ impl ReaderSession {
         } else {
             self.current_locator()
         };
-        self.pages = paging::paginate_measured(ctx, &self.text, &cfg, &self.chapter_starts);
+        let specs = self.build_image_specs();
+        self.page_layouts =
+            paging::paginate_measured_blocks(ctx, &self.text, &cfg, &self.chapter_starts, &specs);
+        self.pages = self
+            .page_layouts
+            .iter()
+            .map(|p| (p.start, p.end))
+            .collect();
         let target = self.pending_restore.take().unwrap_or(old);
         self.page_index = paging::page_index_for_locator(&self.pages, target);
         self.last_layout = Some(sig);
+    }
+
+    /// 抽取每张插图的排版输入（图片索引 + 正文偏移 + 原始像素尺寸）。
+    /// 像素尺寸只读文件头（`image_dimensions`），不解码整图，内存开销可忽略。
+    fn build_image_specs(&self) -> Vec<paging::ImageSpec> {
+        let total = self.units.len();
+        self.epub_images
+            .iter()
+            .enumerate()
+            .map(|(i, img)| {
+                let px = img
+                    .storage_path
+                    .as_ref()
+                    .and_then(|p| image::image_dimensions(p).ok());
+                paging::ImageSpec {
+                    index: i,
+                    text_offset: img.text_offset.min(total),
+                    px,
+                }
+            })
+            .collect()
+    }
+
+    /// 滚动模式布局：整本扁平元素序列（行内混排），按签名缓存，prefs/宽度变化才重建。
+    pub fn ensure_scroll_layout(
+        &mut self,
+        ctx: &egui::Context,
+        prefs: &ReaderPreferences,
+        width: f32,
+    ) {
+        if width <= 4.0 {
+            return;
+        }
+        let cfg = PageConfig::from_prefs(prefs, width, 1000.0);
+        let al = match prefs.text_alignment {
+            youmeng_core::settings::TextAlignment::Left => 0u32,
+            youmeng_core::settings::TextAlignment::Justify => 1u32,
+        };
+        let sig = layout_sig(&cfg, width, 1000.0, al);
+        if self.scroll_sig == Some(sig) && !self.scroll_elements.is_empty() {
+            return;
+        }
+        let specs = self.build_image_specs();
+        self.scroll_elements =
+            paging::layout_all(ctx, &self.text, &cfg, &self.chapter_starts, &specs);
+        self.scroll_sig = Some(sig);
     }
 
     /// 跳转到指定 UTF-16 偏移所在页。

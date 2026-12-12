@@ -6,10 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::text::LayoutJob;
 use egui::{Context, Key};
-use youmeng_core::book::BookFormat;
 use youmeng_core::prefs_ext::{AutoReadPreferences, InputBindings, ReaderCommand, ReaderViewMode};
 use youmeng_core::search_text;
-use youmeng_core::settings::{InfoSlot, ReaderPreferences, TextAlignment, TimeDisplayMode};
+use youmeng_core::settings::{InfoSlot, ReaderPreferences, TimeDisplayMode};
 use youmeng_core::store::Store;
 
 use super::autorea::AutoRead;
@@ -211,12 +210,8 @@ pub fn show(
                 let text_h = (avail.y - bar_h(prefs) - 40.0).max(120.0);
                 sess.ensure_measured(ctx, prefs, avail.x, text_h);
                 render_paged(ui, prefs, sess, fg, full_w);
-                if sess.format == BookFormat::Epub {
-                    let range = sess.pages.get(sess.page_index).copied();
-                    render_epub_images(ctx, ui, sess, prefs, range);
-                }
             } else {
-                render_scroll(ui, prefs, sess, fg);
+                render_scroll(ctx, ui, prefs, sess, fg);
             }
 
             // 底部信息栏。
@@ -240,15 +235,15 @@ fn default_fonts_root() -> std::path::PathBuf {
     youmeng_core::paths::resolve_data_root()
 }
 
-/// 分页模式正文渲染（含字距/行高；两端对齐以“撑满宽度”近似）。
+/// 分页模式正文渲染：按页元素序列顺序绘制「文本行 → 图片块 → 文本行」。
+/// 只解码 / 缓存当前页出现的图片（切页驱逐旧纹理）。
 fn render_paged(
     ui: &mut egui::Ui,
     prefs: &ReaderPreferences,
-    sess: &ReaderSession,
+    sess: &mut ReaderSession,
     fg: egui::Color32,
     avail_w: f32,
 ) {
-    let body = sess.current_page_text();
     let pad_x = prefs.padding_left.max(0.0);
     let pad_y = prefs.padding_top.max(0.0);
     let cfg = super::paging::PageConfig::from_prefs(
@@ -256,23 +251,118 @@ fn render_paged(
         avail_w,
         ui.available_height().max(120.0),
     );
+    let usable_w = (avail_w - pad_x - prefs.padding_right.max(0.0)).max(40.0);
+    let fmt = cfg.text_format(fg);
+
+    let idx = sess.page_index;
+    let elements = if idx < sess.page_layouts.len() {
+        std::mem::take(&mut sess.page_layouts[idx].elements)
+    } else {
+        Vec::new()
+    };
+
+    // 内存策略：本页需要的图片路径集合；不在集合里的纹理立即驱逐。
+    let mut keep: Vec<String> = Vec::new();
+    for e in &elements {
+        if let super::paging::PageElement::ImageBlock { image_index, .. } = e {
+            if let Some(img) = sess.epub_images.get(*image_index) {
+                if let Some(p) = &img.storage_path {
+                    keep.push(p.clone());
+                }
+            }
+        }
+    }
+    sess.image_textures.retain(|k, _| keep.contains(k));
+
     egui::Frame::none()
         .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
         .show(ui, |ui| {
-            let mut job = LayoutJob::default();
-            job.wrap.max_width = (avail_w - pad_x - prefs.padding_right.max(0.0)).max(40.0);
-            let mut fmt = cfg.text_format(fg);
-            if prefs.text_alignment == TextAlignment::Justify {
-                // 近似：加大字距让行更“撑满”，不改变左对齐语义。
-                fmt.extra_letter_spacing = (prefs.letter_spacing + 0.5).max(0.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for e in &elements {
+                match e {
+                    super::paging::PageElement::TextRow {
+                        start,
+                        end,
+                        height,
+                    } => {
+                        let s = (*start).min(sess.units.len());
+                        let en = (*end).min(sess.units.len()).max(s);
+                        let txt = String::from_utf16_lossy(&sess.units[s..en])
+                            .replace('\u{FFFC}', "");
+                        let h = *height;
+                        let fmt = fmt.clone();
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(usable_w, h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                if !txt.trim_end().is_empty() {
+                                    let mut job = LayoutJob::default();
+                                    job.wrap.max_width = usable_w;
+                                    job.append(&txt, 0.0, fmt);
+                                    ui.label(job);
+                                }
+                            },
+                        );
+                    }
+                    super::paging::PageElement::ImageBlock {
+                        image_index,
+                        height,
+                        width,
+                    } => {
+                        let (path, alt) = match sess.epub_images.get(*image_index) {
+                            Some(img) => (img.storage_path.clone(), img.alt.clone()),
+                            None => (None, String::new()),
+                        };
+                        // 只在落到当前页时才解码。
+                        if let Some(p) = &path {
+                            if !sess.image_textures.contains_key(p) {
+                                if let Ok((tex, _, _)) = crate::image_util::load_image_texture(
+                                    ui.ctx(),
+                                    p,
+                                    format!("epub_img_{image_index}"),
+                                ) {
+                                    sess.image_textures.insert(p.clone(), tex);
+                                }
+                            }
+                        }
+                        let tex_id = path
+                            .as_ref()
+                            .and_then(|p| sess.image_textures.get(p))
+                            .map(|t| t.id());
+                        let (w, h) = (*width, *height);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(usable_w, h),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| match tex_id {
+                                Some(id) => {
+                                    ui.add(egui::Image::new(
+                                        egui::load::SizedTexture::new(id, egui::vec2(w, h)),
+                                    ));
+                                }
+                                None => {
+                                    // 无图 / 解码失败：回退 alt 文本。
+                                    ui.label(
+                                        egui::RichText::new(format!("[图片缺失: {alt}]"))
+                                            .italics()
+                                            .size(12.0),
+                                    );
+                                }
+                            },
+                        );
+                    }
+                }
             }
-            job.append(&body, 0.0, fmt);
-            ui.label(job);
         });
+
+    if idx < sess.page_layouts.len() {
+        sess.page_layouts[idx].elements = elements;
+    }
 }
 
-/// 滚动模式正文渲染（整本放在可滚动区内，autorea 驱动 `scroll_offset`）。
+/// 滚动模式正文渲染：整本扁平元素序列放进可滚动区，行内混排插图。
+/// 只解码视口（含上下预取缓冲）附近的图片，其余仅占位保留高度。
 fn render_scroll(
+    ctx: &egui::Context,
     ui: &mut egui::Ui,
     prefs: &ReaderPreferences,
     sess: &mut ReaderSession,
@@ -281,9 +371,17 @@ fn render_scroll(
     let pad_x = prefs.padding_left.max(0.0);
     let pad_y = prefs.padding_top.max(0.0);
     let full_w = ui.available_width();
+    let viewport_h = ui.available_height();
     let cfg = super::paging::PageConfig::from_prefs(prefs, full_w, 1000.0);
-    let text = sess.text.clone();
+    let usable_w = (full_w - pad_x - prefs.padding_right.max(0.0)).max(40.0);
+    let fmt = cfg.text_format(fg);
+
+    sess.ensure_scroll_layout(ctx, prefs, full_w);
+
+    let elements = std::mem::take(&mut sess.scroll_elements);
     let offset = sess.scroll_offset;
+    let preload = 400.0f32;
+
     let out = egui::ScrollArea::vertical()
         .id_salt("reader_scroll")
         .vertical_scroll_offset(offset)
@@ -291,12 +389,104 @@ fn render_scroll(
             egui::Frame::none()
                 .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                 .show(ui, |ui| {
-                    let mut job = LayoutJob::default();
-                    job.wrap.max_width = (full_w - pad_x - prefs.padding_right.max(0.0)).max(40.0);
-                    job.append(&text, 0.0, cfg.text_format(fg));
-                    ui.label(job);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let mut y = 0.0f32;
+                    for e in &elements {
+                        let h = e.height();
+                        match e {
+                            super::paging::PageElement::TextRow {
+                                start,
+                                end,
+                                height,
+                            } => {
+                                let s = (*start).min(sess.units.len());
+                                let en = (*end).min(sess.units.len()).max(s);
+                                let txt = String::from_utf16_lossy(&sess.units[s..en])
+                                    .replace('\u{FFFC}', "");
+                                let hh = *height;
+                                let fmt = fmt.clone();
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(usable_w, hh),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        if !txt.trim_end().is_empty() {
+                                            let mut job = LayoutJob::default();
+                                            job.wrap.max_width = usable_w;
+                                            job.append(&txt, 0.0, fmt);
+                                            ui.label(job);
+                                        }
+                                    },
+                                );
+                            }
+                            super::paging::PageElement::ImageBlock {
+                                image_index,
+                                height,
+                                width,
+                            } => {
+                                let visible =
+                                    y + h >= offset - preload && y <= offset + viewport_h + preload;
+                                if visible {
+                                    let (path, alt) = match sess.epub_images.get(*image_index) {
+                                        Some(img) => (img.storage_path.clone(), img.alt.clone()),
+                                        None => (None, String::new()),
+                                    };
+                                    if let Some(p) = &path {
+                                        if !sess.image_textures.contains_key(p) {
+                                            if let Ok((tex, _, _)) =
+                                                crate::image_util::load_image_texture(
+                                                    ui.ctx(),
+                                                    p,
+                                                    format!("epub_img_{image_index}"),
+                                                )
+                                            {
+                                                sess.image_textures.insert(p.clone(), tex);
+                                            }
+                                        }
+                                    }
+                                    let tex_id = path
+                                        .as_ref()
+                                        .and_then(|p| sess.image_textures.get(p))
+                                        .map(|t| t.id());
+                                    let (w, hh) = (*width, *height);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(usable_w, hh),
+                                        egui::Layout::top_down(egui::Align::Center),
+                                        |ui| match tex_id {
+                                            Some(id) => {
+                                                ui.add(egui::Image::new(
+                                                    egui::load::SizedTexture::new(
+                                                        id,
+                                                        egui::vec2(w, hh),
+                                                    ),
+                                                ));
+                                            }
+                                            None => {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "[图片缺失: {alt}]"
+                                                    ))
+                                                    .italics()
+                                                    .size(12.0),
+                                                );
+                                            }
+                                        },
+                                    );
+                                } else {
+                                    // 视口外：仅占位保留高度，不解码。
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(usable_w, h),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |_ui| {},
+                                    );
+                                }
+                            }
+                        }
+                        y += h;
+                    }
                 });
         });
+
+    sess.scroll_elements = elements;
     sess.scroll_offset = out.state.offset.y;
 }
 
@@ -371,80 +561,6 @@ fn render_pdf(ctx: &Context, ui: &mut egui::Ui, sess: &mut ReaderSession, _prefs
                 .size(11.0)
                 .weak(),
             );
-        }
-    }
-}
-
-/// EPUB 插图：解码当前页范围内的图片并显示（按可用宽度缩放、仅缓存当前页纹理）。
-fn render_epub_images(
-    ctx: &Context,
-    ui: &mut egui::Ui,
-    sess: &mut ReaderSession,
-    prefs: &ReaderPreferences,
-    range: Option<(usize, usize)>,
-) {
-    if sess.epub_images.is_empty() {
-        return;
-    }
-    let (s, e) = range.unwrap_or((0, usize::MAX));
-    // 收集当前页要显示的图片（owned，避免与后面可变借用冲突）。
-    let targets: Vec<(usize, Option<String>, String)> = sess
-        .epub_images
-        .iter()
-        .enumerate()
-        .filter(|(_, img)| img.text_offset >= s && img.text_offset < e.max(s + 1))
-        .map(|(i, img)| (i, img.storage_path.clone(), img.alt.clone()))
-        .collect();
-    if targets.is_empty() {
-        return;
-    }
-    // 驱逐当前页不再需要的纹理（内存控制）。
-    let keep: std::collections::HashSet<String> = targets
-        .iter()
-        .filter_map(|(_, p, _)| p.clone())
-        .collect();
-    sess.image_textures.retain(|k, _| keep.contains(k));
-
-    let max_w = (ui.available_width()
-        - prefs.padding_left.max(0.0)
-        - prefs.padding_right.max(0.0))
-    .max(40.0);
-    for (i, path, alt) in targets {
-        match path {
-            None => {
-                ui.label(
-                    egui::RichText::new(format!("[图片缺失: {alt}]"))
-                        .italics()
-                        .size(12.0),
-                );
-            }
-            Some(path) => {
-                if !sess.image_textures.contains_key(&path) {
-                    match crate::image_util::load_image_texture(ctx, &path, format!("epub_img_{i}")) {
-                        Ok((tex, _w, _h)) => {
-                            sess.image_textures.insert(path.clone(), tex);
-                        }
-                        Err(err) => {
-                            ui.label(
-                                egui::RichText::new(format!("[图片解码失败: {alt} ({err})]"))
-                                    .italics()
-                                    .size(12.0),
-                            );
-                            continue;
-                        }
-                    }
-                }
-                if let Some(tex) = sess.image_textures.get(&path) {
-                    let ts = tex.size_vec2();
-                    let scale = (max_w / ts.x).min(1.0);
-                    let disp = egui::vec2(ts.x * scale, ts.y * scale);
-                    ui.add_space(6.0);
-                    ui.vertical_centered(|ui| {
-                        ui.add(egui::Image::new(egui::load::SizedTexture::new(tex.id(), disp)));
-                    });
-                    ui.add_space(6.0);
-                }
-            }
         }
     }
 }

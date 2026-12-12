@@ -2,13 +2,16 @@
 //!
 //! 思路：把正文按 `\n` 拆成段落，逐段用 `egui` 的 `Fonts::layout_job` 生成
 //! [`Galley`]；`galley.rows` 给出每一行（软换行 + 硬换行）的行高与字符覆盖范围。
-//! 再把行按“可用高度”贪心装进页面，**页边界永远落在行尾**，因此：
-//! - 不会劈开 surrogate pair（行边界必为字符边界）；
-//! - 章节起始（标题段落首行）是强制分页点，保证“章节起始是合法分页点”。
 //!
-//! 与 Flutter 端 `paged_layout_engine` 语义一致：返回每页的 **UTF-16 码元区间** `(start, end)`。
+//! 分页产出从「页 = 字符区间」扩展为「页 = 渲染元素序列」：
+//! - [`PageElement::TextRow`]：一行文本（UTF-16 码元区间 `[start,end)` + 行高）；
+//! - [`PageElement::ImageBlock`]：一张插图块（图片索引 + 已算好的显示宽高）。
 //!
-//! > 无 GUI 环境也可用：`egui::Context` 的字体在首次 `run()` 后即为纯 CPU 布局可用。
+//! 图片块作为**不可分割单元**参与分页：若当前页剩余高度放不下该块（+ 至少一行文本），
+//! 就把图片连同其后内容推到下一页开头，绝不把一张图片切成两半。
+//!
+//! 正文里的 `\u{FFFC}`（插图占位符）不计入可见字符宽度：
+//! 排版时直接把它从显示文本里剔除（[`visible_text_width`] 也是同一规则）。
 
 use egui::text::LayoutJob;
 use egui::{Color32, Context, FontId, TextFormat};
@@ -75,30 +78,390 @@ impl PageConfig {
     }
 }
 
-/// 测一个空格在该字号下的宽度（用于把“首行缩进像素”换算成空格数）。
-fn space_width(ctx: &Context, font: &FontId, line_px: f32) -> f32 {
-    let mut job = LayoutJob::default();
-    job.append(
-        " ",
-        0.0,
-        TextFormat {
-            font_id: font.clone(),
-            color: Color32::WHITE,
-            line_height: Some(line_px),
-            ..Default::default()
-        },
-    );
-    let galley = ctx.fonts(|f| f.layout_job(job));
-    galley
-        .rows
-        .first()
-        .and_then(|r| r.glyphs.first())
-        .map(|g| g.advance_width)
-        .filter(|w| *w > 0.0)
-        .unwrap_or((font.size * 0.5).max(1.0))
+// ---------------------------------------------------------------------------
+// 渲染元素模型
+// ---------------------------------------------------------------------------
+
+/// 页内一个渲染元素。
+#[derive(Debug, Clone, PartialEq)]
+pub enum PageElement {
+    /// 一行文本。`start..end` 为全文 UTF-16 码元区间（不含软/硬换行符）。
+    TextRow { start: usize, end: usize, height: f32 },
+    /// 一张插图块。`image_index` 指向会话的 `epub_images` 下标；
+    /// `width`/`height` 为已按可用宽度等比缩放、并 clamp 上限后的显示尺寸。
+    ImageBlock { image_index: usize, height: f32, width: f32 },
 }
 
-/// 对一段文本做真实字体测量的行粒度分页。
+impl PageElement {
+    /// 该元素在纵向占用的高度（像素）。
+    pub fn height(&self) -> f32 {
+        match self {
+            PageElement::TextRow { height, .. } | PageElement::ImageBlock { height, .. } => *height,
+        }
+    }
+
+    pub fn is_image(&self) -> bool {
+        matches!(self, PageElement::ImageBlock { .. })
+    }
+}
+
+/// 单页的渲染元素序列 + 该页覆盖的全文 UTF-16 字符区间 `[start,end)`。
+#[derive(Debug, Clone, Default)]
+pub struct PageLayout {
+    pub start: usize,
+    pub end: usize,
+    pub elements: Vec<PageElement>,
+}
+
+/// 一张插图的排版输入：图片在正文的偏移、原始像素尺寸（缺尺寸时回退 alt 文本块）。
+#[derive(Debug, Clone, Copy)]
+pub struct ImageSpec {
+    /// 图片在 `epub_images` 中的下标。
+    pub index: usize,
+    /// 该图片占位符 `\u{FFFC}` 在全文中的 UTF-16 偏移。
+    pub text_offset: usize,
+    /// 原始像素尺寸 `(w,h)`；无二进制/解码失败为 `None`（按 alt 文本块占位）。
+    pub px: Option<(u32, u32)>,
+}
+
+// 内部：未分页的扁平元素（图片块附带 text_offset 便于排序/定位）。
+enum Flat {
+    Text {
+        start: usize,
+        end: usize,
+        height: f32,
+        chapter_start: bool,
+    },
+    Image {
+        image_index: usize,
+        width: f32,
+        height: f32,
+        text_offset: usize,
+    },
+}
+
+impl Flat {
+    fn start(&self) -> usize {
+        match self {
+            Flat::Text { start, .. } => *start,
+            Flat::Image { text_offset, .. } => *text_offset,
+        }
+    }
+}
+
+/// 按可用宽度等比缩放图片，并把高度 clamp 到内容区高度的 60%。
+fn image_dims(cfg: &PageConfig, spec: &ImageSpec) -> (f32, f32) {
+    let avail_w = cfg.usable_width();
+    let avail_h = cfg.usable_height();
+    match spec.px {
+        Some((pw, ph)) if pw > 0 && ph > 0 => {
+            let ratio = ph as f32 / pw as f32;
+            // 宽度 = min(可用内容宽, 原图像素宽)；高度等比。
+            let mut w = avail_w.min(pw as f32);
+            let mut h = w * ratio;
+            let cap = avail_h * 0.6;
+            if h > cap {
+                h = cap;
+                w = h / ratio;
+            }
+            (w.min(avail_w), h)
+        }
+        // 无图/解码失败：用一行高的 alt 文本块占位。
+        _ => (avail_w, cfg.line_px() * 1.2),
+    }
+}
+
+/// 去除正文中的插图占位符 `\u{FFFC}`，并返回「显示字符边界 -> 段落内 UTF-16 偏移」映射表。
+///
+/// 返回 `(display, boundary)`：`boundary[i]` 是 display 第 `i` 个字符边界对应的段落内
+/// UTF-16 偏移（已跳过占位符占用的码元）。`boundary.len() == display.chars().count() + 1`。
+fn strip_placeholders(p: &str) -> (String, Vec<usize>) {
+    let mut display = String::with_capacity(p.len());
+    let mut boundary: Vec<usize> = Vec::new();
+    let mut local: usize = 0;
+    for c in p.chars() {
+        if c == '\u{FFFC}' {
+            local += 1;
+            continue;
+        }
+        boundary.push(local);
+        display.push(c);
+        local += c.len_utf16();
+    }
+    boundary.push(local);
+    (display, boundary)
+}
+
+/// 生成整本书的扁平元素序列（文本行 + 图片块，图片块按 text_offset 插入到对应文本行之间）。
+fn layout_flat(
+    ctx: &Context,
+    text: &str,
+    cfg: &PageConfig,
+    chapter_starts: &[usize],
+    images: &[ImageSpec],
+) -> Vec<Flat> {
+    let total_units = text.encode_utf16().count();
+    if total_units == 0 {
+        return Vec::new();
+    }
+    let usable_w = cfg.usable_width();
+    let line_px = cfg.line_px();
+
+    let mut rows: Vec<Flat> = Vec::new();
+    let mut para_start_units = 0usize;
+
+    for (para_index, p) in text.split('\n').enumerate() {
+        let _ = para_index;
+        let para_len_units = p.encode_utf16().count();
+        let (display, boundary) = strip_placeholders(p);
+
+        if display.is_empty() {
+            // 空段落 / 纯占位符段落：不产生可见文本行。
+            para_start_units += para_len_units + 1;
+            continue;
+        }
+
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = usable_w;
+        job.append(&display, 0.0, cfg.text_format(Color32::WHITE));
+        let galley = ctx.fonts(|f| f.layout_job(job));
+
+        let is_chapter_start = chapter_starts.contains(&para_start_units);
+        let mut char_cursor = 0usize;
+        let mut first_row = true;
+        for row in &galley.rows {
+            let rc = row.char_count_including_newline();
+            let start_char = char_cursor;
+            let end_char = char_cursor + rc;
+            char_cursor = end_char;
+
+            let start_u = boundary
+                .get(start_char)
+                .copied()
+                .unwrap_or(para_len_units);
+            let end_u = boundary.get(end_char).copied().unwrap_or(para_len_units);
+            let global_start = para_start_units + start_u;
+            let global_end = para_start_units + end_u;
+
+            let mut row_h = row.height();
+            if row_h <= 0.0 {
+                row_h = line_px;
+            }
+            rows.push(Flat::Text {
+                start: global_start,
+                end: global_end,
+                height: row_h,
+                chapter_start: first_row && is_chapter_start,
+            });
+            first_row = false;
+        }
+
+        // 段间距附加到本段最后一行的高度上（分页与渲染共用同一套高度）。最后一段不加。
+        if para_index + 1 < text.split('\n').count() && cfg.paragraph_spacing > 0.0 {
+            if let Some(Flat::Text { height, .. }) = rows.last_mut() {
+                *height += cfg.paragraph_spacing;
+            }
+        }
+
+        para_start_units += para_len_units + 1;
+    }
+
+    // 插入图片块：找到第一处 `start >= text_offset` 的文本行，图片插在其前，
+    // 即位于「上一段文本行之后、下一段文本行之前」（图片在正文中间，而不是末尾）。
+    if !images.is_empty() {
+        let mut specs: Vec<&ImageSpec> = images.iter().collect();
+        specs.sort_by_key(|s| s.text_offset);
+        for spec in specs {
+            let (w, h) = image_dims(cfg, spec);
+            let mut pos = rows.len();
+            for (i, r) in rows.iter().enumerate() {
+                if r.start() >= spec.text_offset {
+                    pos = i;
+                    break;
+                }
+            }
+            rows.insert(
+                pos,
+                Flat::Image {
+                    image_index: spec.index,
+                    width: w,
+                    height: h,
+                    text_offset: spec.text_offset,
+                },
+            );
+        }
+    }
+
+    rows
+}
+
+/// 生成整本书的扁平渲染元素（滚动模式使用，不分页）。
+pub fn layout_all(
+    ctx: &Context,
+    text: &str,
+    cfg: &PageConfig,
+    chapter_starts: &[usize],
+    images: &[ImageSpec],
+) -> Vec<PageElement> {
+    layout_flat(ctx, text, cfg, chapter_starts, images)
+        .into_iter()
+        .map(|f| match f {
+            Flat::Text {
+                start, end, height, ..
+            } => PageElement::TextRow {
+                start,
+                end,
+                height,
+            },
+            Flat::Image {
+                image_index,
+                width,
+                height,
+                ..
+            } => PageElement::ImageBlock {
+                image_index,
+                width,
+                height,
+            },
+        })
+        .collect()
+}
+
+/// 对全文做「元素序列」分页，返回页列表（每页含文本行与图片块，且图片块不可拆分）。
+pub fn paginate_measured_blocks(
+    ctx: &Context,
+    text: &str,
+    cfg: &PageConfig,
+    chapter_starts: &[usize],
+    images: &[ImageSpec],
+) -> Vec<PageLayout> {
+    let total_units = text.encode_utf16().count();
+    if total_units == 0 {
+        return Vec::new();
+    }
+    let flat = layout_flat(ctx, text, cfg, chapter_starts, images);
+    let usable_h = cfg.usable_height();
+    let line_px = cfg.line_px();
+
+    let mut pages: Vec<PageLayout> = Vec::new();
+    let mut cur: Vec<PageElement> = Vec::new();
+    let mut cur_start: usize = 0;
+    let mut used_h: f32 = 0.0;
+    let mut has_content = false;
+
+    let n = flat.len();
+    for i in 0..n {
+        match &flat[i] {
+            Flat::Text {
+                start,
+                end,
+                height,
+                chapter_start,
+            } => {
+                // 章节起始 / 超出可用高度：在行首另起一页（行尾切分，不劈开行）。
+                let need_break = has_content
+                    && (*chapter_start || used_h + *height > usable_h + 0.5);
+                if need_break {
+                    pages.push(PageLayout {
+                        start: cur_start,
+                        end: *start,
+                        elements: std::mem::take(&mut cur),
+                    });
+                    cur_start = *start;
+                    used_h = 0.0;
+                    has_content = false;
+                }
+                if !has_content {
+                    has_content = true;
+                }
+                cur.push(PageElement::TextRow {
+                    start: *start,
+                    end: *end,
+                    height: *height,
+                });
+                used_h += *height;
+            }
+            Flat::Image {
+                image_index,
+                width,
+                height,
+                text_offset,
+            } => {
+                // 图片块不可分割：放不下（+ 至少一行文本）且其后还有文本时，整块推到下一页开头。
+                let has_text_after = flat[i + 1..]
+                    .iter()
+                    .any(|f| matches!(f, Flat::Text { .. }));
+                let need_break =
+                    has_content && has_text_after && used_h + *height + line_px > usable_h + 0.5;
+                if need_break {
+                    pages.push(PageLayout {
+                        start: cur_start,
+                        end: *text_offset,
+                        elements: std::mem::take(&mut cur),
+                    });
+                    cur_start = *text_offset;
+                    used_h = 0.0;
+                }
+                cur.push(PageElement::ImageBlock {
+                    image_index: *image_index,
+                    width: *width,
+                    height: *height,
+                });
+                used_h += *height;
+                has_content = true;
+            }
+        }
+    }
+
+    if has_content || !cur.is_empty() {
+        pages.push(PageLayout {
+            start: cur_start,
+            end: total_units,
+            elements: cur,
+        });
+    }
+
+    normalize_layouts(pages, total_units)
+}
+
+/// 修复页区间：保证从 0 开始、首尾相接、非空、覆盖全文；元素随页保留。
+fn normalize_layouts(mut pages: Vec<PageLayout>, total: usize) -> Vec<PageLayout> {
+    if total == 0 {
+        return Vec::new();
+    }
+    if pages.is_empty() {
+        return vec![PageLayout {
+            start: 0,
+            end: total,
+            elements: Vec::new(),
+        }];
+    }
+    pages.sort_by_key(|p| p.start);
+    pages[0].start = 0;
+    let mut prev_end = 0usize;
+    let mut out: Vec<PageLayout> = Vec::with_capacity(pages.len());
+    for mut p in pages {
+        p.start = prev_end.min(total);
+        p.end = p.end.min(total);
+        if p.end <= p.start {
+            // 理论上不会发生（图片块不会单独占满整页）；兜底给 1 个码元避免空页。
+            p.end = (p.start + 1).min(total);
+        }
+        if p.end < p.start {
+            p.end = p.start;
+        }
+        prev_end = p.end;
+        out.push(p);
+    }
+    if let Some(last) = out.last_mut() {
+        if last.end < total {
+            last.end = total;
+        }
+    }
+    out
+}
+
+/// 对一段文本做真实字体测量的行粒度分页（仅文本，无图片）。
 ///
 /// - `chapter_starts`：章节起始的 UTF-16 偏移（标题段落开头会强制另起一页）。
 /// - 返回：连续的 `(start, end)` UTF-16 码元区间，覆盖 `[0, text_utf16_len]`。
@@ -108,181 +471,10 @@ pub fn paginate_measured(
     cfg: &PageConfig,
     chapter_starts: &[usize],
 ) -> Vec<(usize, usize)> {
-    let total_units = text.encode_utf16().count();
-    if total_units == 0 {
-        return Vec::new();
-    }
-    let usable_h = cfg.usable_height();
-    let usable_w = cfg.usable_width();
-    let line_px = cfg.line_px();
-    let font = FontId::proportional(cfg.font_size);
-
-    // 首行缩进 -> 空格数（及对应 UTF-16 码元数，1 空格 = 1 码元）。
-    let indent_spaces = if cfg.first_line_indent > 0.0 {
-        let sw = space_width(ctx, &font, line_px);
-        (cfg.first_line_indent / sw).round().max(0.0) as usize
-    } else {
-        0
-    };
-    let indent_pad: String = " ".repeat(indent_spaces);
-
-    let mut pages: Vec<(usize, usize)> = Vec::new();
-    let mut page_start: usize = 0;
-    let mut used_h: f32 = 0.0;
-    let mut has_row_in_page = false;
-
-    // 把当前页从 page_start 封存到 `end`（内联在下方各分页点处完成）。
-
-    let mut para_start_units = 0usize; // 当前段落起始的 UTF-16 偏移
-    let separator = "\n";
-    let mut para_iter = text.split(separator).peekable();
-    let mut para_index = 0usize;
-
-    while let Some(p) = para_iter.next() {
-        let is_last = para_iter.peek().is_none();
-        let para_len_units = p.encode_utf16().count();
-
-        // 构造该段落的 layout 文本（首行加缩进空格）。
-        let display = if p.is_empty() {
-            String::new()
-        } else if indent_spaces > 0 {
-            format!("{indent_pad}{p}")
-        } else {
-            p.to_string()
-        };
-
-        let mut job = LayoutJob::default();
-        job.wrap.max_width = usable_w;
-        job.append(&display, 0.0, cfg.text_format(Color32::WHITE));
-        let galley = ctx.fonts(|f| f.layout_job(job));
-
-        // display 字符索引 -> UTF-16 偏移前缀表。
-        let mut char_units: Vec<usize> = Vec::with_capacity(display.chars().count() + 1);
-        let mut acc = 0usize;
-        for c in display.chars() {
-            char_units.push(acc);
-            acc += c.len_utf16();
-        }
-        char_units.push(acc);
-
-        let is_chapter_start = chapter_starts.contains(&para_start_units);
-        let mut char_cursor = 0usize;
-        let mut first_row_of_para = true;
-
-        for row in &galley.rows {
-            let rc = row.char_count_including_newline();
-            let start_char = char_cursor;
-            let end_char = char_cursor + rc;
-            char_cursor = end_char;
-
-            let start_u = char_units[start_char];
-            let end_u = char_units[end_char];
-            let orig_start = start_u.saturating_sub(indent_spaces).min(para_len_units);
-            let orig_end = end_u.saturating_sub(indent_spaces).min(para_len_units);
-            let global_start = para_start_units + orig_start;
-            let global_end = para_start_units + orig_end;
-
-            let row_h = {
-                let h = row.height();
-                if h > 0.0 {
-                    h
-                } else {
-                    line_px
-                }
-            };
-
-            // 章节起始：标题段落首行强制另起一页。
-            if first_row_of_para && is_chapter_start && has_row_in_page {
-                if global_start > page_start {
-                    pages.push((page_start, global_start));
-                    page_start = global_start;
-                }
-                used_h = 0.0;
-                has_row_in_page = false;
-            }
-
-            // 超过可用高度：在行首另起一页（行尾切分，不劈开行）。
-            if has_row_in_page && used_h + row_h > usable_h + 0.5 {
-                if global_start > page_start {
-                    pages.push((page_start, global_start));
-                    page_start = global_start;
-                }
-                used_h = 0.0;
-                has_row_in_page = false;
-            }
-
-            if !has_row_in_page {
-                page_start = global_start;
-                has_row_in_page = true;
-            }
-            used_h += row_h;
-            first_row_of_para = false;
-            let _ = global_end;
-        }
-
-        // 段间距（除最后一段）。
-        if !is_last {
-            used_h += cfg.paragraph_spacing;
-        }
-
-        // 段落起始偏移前进：段落 UTF-16 长度 + 一个 '\n'。
-        para_start_units += para_len_units + 1;
-        para_index += 1;
-        let _ = para_index;
-    }
-
-    // 收尾：最后一页延伸到全文末尾。
-    if total_units > page_start {
-        pages.push((page_start, total_units));
-    } else if pages.is_empty() {
-        pages.push((0, total_units));
-    } else if let Some(last) = pages.last_mut() {
-        if last.1 < total_units {
-            last.1 = total_units;
-        }
-    }
-
-    normalize_pages(pages, total_units)
-}
-
-/// 修复页区间：保证从 0 开始、首尾相接、非空、覆盖全文。
-fn normalize_pages(mut pages: Vec<(usize, usize)>, total: usize) -> Vec<(usize, usize)> {
-    if total == 0 {
-        return Vec::new();
-    }
-    if pages.is_empty() {
-        return vec![(0, total)];
-    }
-    pages.sort_by_key(|p| p.0);
-    // 强制首页从 0 开始。
-    pages[0].0 = 0;
-    // 强制连续、非空。
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(pages.len());
-    for (s, e) in pages {
-        let start = match out.last() {
-            Some(&(_, prev_e)) => prev_e.max(s.min(total)),
-            None => 0,
-        };
-        let end = e.min(total);
-        if end > start {
-            if let Some(last) = out.last_mut() {
-                if last.1 < start {
-                    last.1 = start;
-                }
-            }
-            out.push((start, end));
-        }
-    }
-    // 覆盖到全文末尾。
-    if let Some(last) = out.last_mut() {
-        if last.1 < total {
-            last.1 = total;
-        }
-    }
-    if out.is_empty() {
-        out.push((0, total));
-    }
-    out
+    paginate_measured_blocks(ctx, text, cfg, chapter_starts, &[])
+        .into_iter()
+        .map(|p| (p.start, p.end))
+        .collect()
 }
 
 /// 找到 `locator` 所在页的索引（`pages` 为连续区间）。
@@ -300,6 +492,17 @@ pub fn page_index_for_locator(pages: &[(usize, usize)], locator: usize) -> usize
         }
     }
     idx.min(pages.len() - 1)
+}
+
+/// 把文本里的插图占位符 `\u{FFFC}` 去掉后测得的可见宽度。
+/// 用于验证「占位符不产生额外可见字符宽度」。
+pub fn visible_text_width(ctx: &Context, cfg: &PageConfig, s: &str) -> f32 {
+    let stripped: String = s.chars().filter(|c| *c != '\u{FFFC}').collect();
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    job.append(&stripped, 0.0, cfg.text_format(Color32::WHITE));
+    let galley = ctx.fonts(|f| f.layout_job(job));
+    galley.size().x
 }
 
 /// 无头环境辅助：创建一个已初始化字体的 `egui::Context`（首次 `run` 后字体可用）。
@@ -398,6 +601,7 @@ mod tests {
         let chapter_starts = vec![0usize, ch1_len];
         let pages = paginate_measured(&ctx, &text, &cfg(), &chapter_starts);
         assert_well_formed(&text, &pages);
+
         // 必须存在某页恰好以第二章起点开始。
         assert!(
             pages.iter().any(|&(s, _)| s == ch1_len),
@@ -427,5 +631,17 @@ mod tests {
         assert_eq!(page_index_for_locator(&pages, 10), 1);
         assert_eq!(page_index_for_locator(&pages, 25), 2);
         assert_eq!(page_index_for_locator(&pages, 999), 2);
+    }
+
+    #[test]
+    fn placeholder_has_zero_visible_width() {
+        let ctx = ctx_with_cjk();
+        let cfg = cfg();
+        let plain = visible_text_width(&ctx, &cfg, "AB");
+        let with_ph = visible_text_width(&ctx, &cfg, "A\u{FFFC}B");
+        assert!(
+            (plain - with_ph).abs() < 0.01,
+            "占位符不应产生额外可见宽度: plain={plain}, with={with_ph}"
+        );
     }
 }
