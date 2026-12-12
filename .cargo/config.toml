@@ -2,3 +2,8 @@
 # 该选项由较新的 cargo 提供（本机 cargo 1.100.1 支持）。
 [resolver]
 incompatible-rust-versions = "fallback"
+
+# 静态链接 MSVC CRT：消除对 VCRUNTIME140.dll / MSVCP140.dll 的运行时依赖，
+# 用户无需安装 VC++ 运行库即可双击运行。对 windows host 的原生构建同样生效。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

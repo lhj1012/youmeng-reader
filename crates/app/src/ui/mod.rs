@@ -372,13 +372,9 @@ impl YoumengApp {
 }
 
 fn default_data_root() -> PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("youmeng-reader");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+    // 跨平台数据目录：dirs::data_dir()/YoumengReader → <exe>/data → temp/YoumengReader。
+    // 绝不硬编码 Linux 专属路径（$XDG_DATA_HOME / /root / ~/.local / /tmp）。
+    youmeng_core::paths::resolve_data_root()
 }
 
 impl eframe::App for YoumengApp {

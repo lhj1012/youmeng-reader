@@ -210,11 +210,8 @@ pub fn show(
 }
 
 fn default_fonts_root() -> std::path::PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")))
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("youmeng-reader")
+    // 与主数据目录保持一致：跨平台解析，不再依赖 $XDG_DATA_HOME / $HOME。
+    youmeng_core::paths::resolve_data_root()
 }
 
 /// 分页模式正文渲染（含字距/行高；两端对齐以“撑满宽度”近似）。

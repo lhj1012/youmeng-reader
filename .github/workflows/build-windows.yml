@@ -2,15 +2,18 @@ name: build-windows
 
 # windows-2022 原生构建：
 #   1) 单独一个 job 验证 MuPDF 能否在 Windows 原生（MSVC）编译通过，输出成败与日志；
-#   2) 主 job 用 cargo build --release 构建 app、cargo test -p core，并产出 exe artifact。
+#   2) 主 job 用 cargo build --release 构建 app、cargo test（core + app），
+#      并产出「zip 根只有一个 youmeng-reader.exe」的 artifact，方便用户解压即双击。
 #
-# MuPDF 修复说明：
-#   mupdf-sys 0.4.4 在 MSVC 下会把 resources/fonts/{droid,noto,sil,han} 交给 bin2coff.exe
-#   转 obj，但该 crate 发布时用 [exclude] 把这些字体剔除了 -> libresources.vcxproj
-#   报 "Couldn't open file ...DroidSansFallback.ttf" -> MSB3721 -> mupdf-sys 构建失败(101)。
-#   mupdf 0.8.0 已在上游修复：build 时代码 (msbuild.rs::remove_libresources_fonts) 会从
-#   libresources.vcxproj 中删除这些缺失字体的引用，并 patch geometry.c 的 NAN 兼容 VS2022。
-#   因此这里把探测 crate 升级到 mupdf 0.8.0（默认仅 base14-fonts，最小化、快速）。
+# 说明：
+# - .cargo/config.toml 已设置 `target-feature=+crt-static`，静态链接 MSVC CRT，
+#   exe 不再依赖 VCRUNTIME140 / MSVCP140。
+# - artifact 只上传 target/release/youmeng-reader.exe 一个文件，upload-artifact
+#   会把它放在 zip 根目录，避免出现多份多层目录。
+#
+# MuPDF 修复说明（不变）：
+#   mupdf-sys 0.4.4 在 MSVC 下会因缺失字体失败；mupdf 0.8.0 已在上游修复，
+#   因此探测 crate 固定使用 mupdf 0.8.0（默认仅 base14-fonts，最小化、快速）。
 
 on:
   push:
@@ -80,7 +83,7 @@ jobs:
           if-no-files-found: warn
 
   build:
-    name: Build app + test core (windows-2022)
+    name: Build app + test core/app (windows-2022)
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -91,24 +94,29 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Show crt-static config
+        shell: pwsh
+        run: |
+          Get-Content .cargo/config.toml
+
       - name: cargo build --release
         run: cargo build --release
 
       - name: cargo test -p youmeng-core
         run: cargo test -p youmeng-core
 
-      - name: Stage exe into crates/app/target/release
+      - name: cargo test -p youmeng-app
+        run: cargo test -p youmeng-app
+
+      - name: Show built exe
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path crates/app/target/release | Out-Null
-          Copy-Item -Force target/release/youmeng-reader.exe crates/app/target/release/youmeng-reader.exe
-          Get-ChildItem crates/app/target/release
+          Get-ChildItem target/release/youmeng-reader.exe | Format-List Name,Length,FullName
 
-      - name: Upload exe artifacts
+      - name: Upload exe artifact (single exe at zip root)
         uses: actions/upload-artifact@v4
         with:
           name: youmeng-reader-windows
-          path: |
-            target/release/youmeng-reader.exe
-            crates/app/target/release/youmeng-reader.exe
+          # 只上传这一个文件；upload-artifact 会把它放在 artifact zip 的根目录。
+          path: target/release/youmeng-reader.exe
           if-no-files-found: error
