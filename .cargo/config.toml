@@ -3,7 +3,11 @@
 [resolver]
 incompatible-rust-versions = "fallback"
 
-# 静态链接 MSVC CRT：消除对 VCRUNTIME140.dll / MSVCP140.dll 的运行时依赖，
-# 用户无需安装 VC++ 运行库即可双击运行。对 windows host 的原生构建同样生效。
-[target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+# ── Windows CRT 说明（阶段 3 起）────────────────────────────────────────────
+# 阶段 1/2 曾设置 `-C target-feature=+crt-static`（静态链接 MSVC CRT，免 VC++ 运行库）。
+# 阶段 3 引入 MuPDF：mupdf-sys 在 Windows 用 MSBuild 构建，其 vcxproj 固定
+# `RuntimeLibrary=MultiThreadedDLL`（即 /MD，动态 CRT）。若 Rust 侧仍 +crt-static，
+# 会与 MuPDF 的 C 目标文件混用两套 CRT，链接期报大量
+#   LNK2001: unresolved external symbol __imp_fopen / __imp__time64 ...
+# 因此这里改为使用**动态 CRT**（默认，不加 +crt-static），与 MuPDF 保持一致；
+# 运行时依赖的 VC++ 运行库（vcruntime140 / msvcp140 等）由 CI 在打包时一并复制进 artifact。

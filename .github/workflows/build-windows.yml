@@ -97,7 +97,7 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Show crt-static config
+      - name: Show cargo config
         shell: pwsh
         run: |
           Get-Content .cargo/config.toml
@@ -137,14 +137,35 @@ jobs:
           Get-ChildItem target\release\youmeng-reader.exe, target\release\*.dll |
             Format-Table Name,Length
 
-      - name: Upload exe + Mesa DLLs artifact (all at zip root, same dir)
+      # MuPDF 的 Windows MSBuild 工程使用动态 CRT（/MD），故 Rust 侧也改用动态 CRT；
+      # 这里把 VC++ 运行库 DLL 一并拷到 exe 同级，保证解压即用（无需另装 VC++ 运行库）。
+      - name: Copy VC++ runtime DLLs (dynamic CRT)
+        shell: pwsh
+        run: |
+          $dlls = @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "concrt140.dll")
+          foreach ($d in $dlls) {
+            $src = Join-Path $env:SystemRoot "System32\$d"
+            if (Test-Path $src) {
+              Copy-Item $src target\release\ -Force
+              Write-Host "copied $d"
+            } else {
+              Write-Host "::warning::$d not found in System32 (skipped)"
+            }
+          }
+          Get-ChildItem target\release\*.dll | Format-Table Name,Length
+
+      - name: Upload exe + Mesa/VC runtime DLLs artifact (all at zip root, same dir)
         uses: actions/upload-artifact@v4
         with:
           name: youmeng-reader-windows
           # 多文件上传时，upload-artifact 以这些文件的最近公共父目录
-          # (target/release) 为根，故 exe 与 dll 都落在 artifact zip 的根目录、彼此同级。
+          # (target\release) 为根，故 exe 与 dll 都落在 artifact zip 的根目录、彼此同级。
           path: |
-            target/release/youmeng-reader.exe
-            target/release/opengl32.dll
-            target/release/libgallium_wgl.dll
+            target\release\youmeng-reader.exe
+            target\release\opengl32.dll
+            target\release\libgallium_wgl.dll
+            target\release\vcruntime140.dll
+            target\release\vcruntime140_1.dll
+            target\release\msvcp140.dll
+            target\release\concrt140.dll
           if-no-files-found: error

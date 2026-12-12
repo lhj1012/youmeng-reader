@@ -536,3 +536,37 @@ KV 存取（`kv_app_theme_roundtrip` / `kv_input_bindings_roundtrip` / `kv_auto_
 - [ ] 字体子集化与字体导入流程（当前只列出现有 `.ttf/.otf` 并尝试加载）。
 - [ ] 时区化时钟（当前 UTC；无 tz crate）。
 - [ ] 「点击录制改绑」目前监听 egui 键盘事件；非焦点窗口的全局热键未接（无全局 hook）。
+
+
+---
+
+## 阶段 3：MuPDF PDF 渲染正式接入 + EPUB 图片落盘显示
+
+### 3.1 PDF 接入
+- **依赖**：`crates/app` 增加 `mupdf = 0.8.0`（`default-features=false`, `features=["base14-fonts","system-fonts"]`），
+  特性 `pdf` 且 `default = ["pdf"]`；`--no-default-features` 时完全剔除 mupdf（feature 隔离已本地验证）。
+- **渲染后端**：`crates/app/src/pdf.rs` —— `PdfDoc::{open,page_count,page_size,render_page,text_of_page}`；
+  `render_page` 用 `Page::to_pixmap(&Matrix::new_scale(scale), &Colorspace::device_rgb(), alpha=false, extras=true)`
+  得到 RGBA，`egui::ColorImage::from_rgba_unmultiplied` + `ctx.load_texture` 上传纹理。
+- **格式分流**：`youmeng_core::book::BookFormat { Txt, Epub, Pdf }`；`content_items.format` 记录格式，
+  `source_path` 记录落盘文件。`store.insert_book_with_format` / `store.insert_pdf_book`。
+- **导入**：`import .pdf` 只做「复制源文件到 `books/pdf/<sha256>/source.pdf` + 写 manifest」，
+  不进入 `content_documents`；页数惰性读取（打开时由 MuPDF 读）。
+- **阅读页**：PDF 分支整页居中显示；`scale = clamp(面板宽/页宽 × 缩放倍率, 0.5, 3.0)`；
+  **内存策略**：纹理缓存 key=`(page_index, scale_bits)`，切页/换缩放即 `clear()` 驱逐，只保留当前页一页纹理。
+  PDF 单页 612×792 @2x 的 RGBA = 1224×1584×4 = **7,755,264 B ≈ 7.40 MiB**。
+- **进度**：复用 `reading_progress.locator` 字段存 **0 基页索引**，`percent = (page+1)/pages*100`。
+- **缩放**：工具栏 `－/＋` 与 `Ctrl+滚轮` 调 `pdf_zoom`（0.5–3.0）。
+
+### 3.2 EPUB 图片
+- 导入时把 spine 引用的图片二进制写入 `books/epub/<sha256>/images/<N>.<ext>`（按文件头/后缀判扩展名）；
+  `EpubImageRef` 增加 `text_offset`（正文里写 `\u{FFFC}` 占位符）与 `storage_path`；`manifest.image_files` 记录清单。
+- 阅读页 `render_epub_images`：仅解码当前页范围内的插图（`image` crate → RGBA → egui 纹理），
+  按可用宽度缩放；纹理缓存 key=storage_path，切页驱逐；无图/解码失败回退 alt 文本。
+- 图片清单以 KV（`book.images.<item_id>`）持久化，打开 EPUB 时载入。
+
+### 3.3 构建 / CI 注意
+- MuPDF 的 Windows MSBuild 工程固定 `/MD`（动态 CRT）。因此阶段 3 起 **移除** `.cargo/config.toml` 的
+  `+crt-static`，Rust 侧改用动态 CRT，避免与 MuPDF 混用两套 CRT 导致 `LNK2001 __imp_*`；
+  CI 打包时把 `vcruntime140(_1)/msvcp140/concrt140` 一并复制进 artifact，做到解压即用。
+- CI `build` job 因编译 MuPDF 需更长超时（90 分钟）；测试改用 `cargo test --release` 复用 release 版 MuPDF。
