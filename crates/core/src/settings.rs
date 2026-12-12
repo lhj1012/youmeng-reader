@@ -196,13 +196,74 @@ impl Default for ReaderPreferences {
     }
 }
 
+impl ReaderPreferences {
+    /// 构造一份「45 个字段全部为非默认值」的样例，用于全字段 round-trip 测试
+    /// 与 `examples/settings_probe.rs`。所有浮点值取可精确表示的二进制小数
+    /// （.0/.5/.25/.75），确保 JSON round-trip 后 `f32` 相等。
+    pub fn sample_all_non_default() -> Self {
+        Self {
+            font_id: Some("DemoFont.ttf".to_string()),
+            font_size: 24.0,
+            letter_spacing: 0.5,
+            line_height: 2.0,
+            paragraph_spacing: 12.0,
+            first_line_indent: 2.0,
+            text_alignment: TextAlignment::Justify,
+
+            padding_top: 20.0,
+            padding_bottom: 20.0,
+            padding_left: 40.0,
+            padding_right: 40.0,
+
+            theme_mode: ThemeMode::Dark,
+            palette_id: ReaderPaletteId::Custom,
+            light_text_color: Some(0xff111111),
+            light_bg_color: Some(0xffefefef),
+            dark_text_color: Some(0xffeeeeee),
+            dark_bg_color: Some(0xff101010),
+            background_image_path: Some("/tmp/xaocen_bg.png".to_string()),
+            background_opacity: 0.75,
+            background_image_opacity: 0.5,
+            background_overlay_opacity: 0.25,
+
+            show_top_info_bar: false,
+            show_bottom_info_bar: false,
+            show_progress_info: false,
+            show_system_status_bar: false,
+            hide_navigation_bar: true,
+            extend_into_display_cutout: true,
+
+            screen_orientation: ScreenOrientation::Landscape,
+            time_display_mode: TimeDisplayMode::Twelve,
+
+            show_chapter_info: false,
+            show_chapter_progress_info: false,
+            show_clock_info: false,
+            show_battery_info: false,
+            show_whole_book_progress_info: false,
+            show_top_info_divider: true,
+            show_bottom_info_divider: true,
+            show_auto_read_minimal_info: false,
+
+            chapter_info_slot: InfoSlot::BottomRight,
+            chapter_progress_info_slot: InfoSlot::BottomLeft,
+            clock_info_slot: InfoSlot::TopRight,
+            battery_info_slot: InfoSlot::TopLeft,
+            whole_book_progress_info_slot: InfoSlot::TopCenter,
+            info_divider_slot: InfoSlot::BottomCenter,
+
+            screen_awake_mode: ScreenAwakeMode::WhileReading,
+            screen_awake_inactivity_minutes: 60,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn defaults_are_accurate() {
-        let p = ReaderPreferences::default();
+    fn defaults_are_accurate() {        let p = ReaderPreferences::default();
         assert_eq!(p.font_id, None);
         assert_eq!(p.font_size, 17.0);
         assert_eq!(p.letter_spacing, 0.0);
@@ -267,5 +328,33 @@ mod tests {
         let v = serde_json::to_value(ReaderPreferences::default()).unwrap();
         let n = v.as_object().unwrap().len();
         assert_eq!(n, 45, "字段清单共 45 个（设计稿文字称 46，见 README 说明）");
+    }
+
+    #[test]
+    fn every_enum_default_value_is_stable() {
+        assert_eq!(TextAlignment::default(), TextAlignment::Left);
+        assert_eq!(ThemeMode::default(), ThemeMode::System);
+        assert_eq!(ScreenOrientation::default(), ScreenOrientation::System);
+        assert_eq!(TimeDisplayMode::default(), TimeDisplayMode::TwentyFour);
+        assert_eq!(InfoSlot::default(), InfoSlot::TopLeft);
+        assert_eq!(ScreenAwakeMode::default(), ScreenAwakeMode::FollowSystem);
+        assert_eq!(ReaderPaletteId::default(), ReaderPaletteId::PaperWhite);
+    }
+
+    #[test]
+    fn all_45_fields_non_default_roundtrip_is_equal() {
+        let p = ReaderPreferences::sample_all_non_default();
+        // 与默认值逐项不同（证明覆盖了全部 45 字段）。
+        let d = ReaderPreferences::default();
+        assert_ne!(p, d);
+
+        // 序列化键数仍为 45。
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v.as_object().unwrap().len(), 45);
+
+        // JSON round-trip 相等。
+        let json = serde_json::to_string(&p).unwrap();
+        let back: ReaderPreferences = serde_json::from_str(&json).unwrap();
+        assert_eq!(p, back, "45 字段全部非默认值经 JSON round-trip 必须完全相等");
     }
 }

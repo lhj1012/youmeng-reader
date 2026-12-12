@@ -10,10 +10,16 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::book::{Book, Collection};
-use crate::settings::ReaderPreferences;
+use crate::prefs_ext::{
+    kv_view_mode, AutoReadPreferences, InputBindings, ReaderViewMode, KV_APP_THEME_MODE,
+    KV_AUTO_READ, KV_INPUT_BINDINGS_WINDOWS,
+};
+use crate::settings::{ReaderPreferences, ThemeMode};
 
 /// store 层错误。
 #[derive(Debug, thiserror::Error)]
@@ -95,7 +101,7 @@ CREATE TABLE IF NOT EXISTS app_settings (
 );
 
 CREATE TABLE IF NOT EXISTS reader_preferences (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
+    item_id INTEGER PRIMARY KEY,
     json TEXT NOT NULL
 );
 
@@ -191,6 +197,47 @@ impl Store {
 
     fn init_schema(&self) -> Result<()> {
         self.conn.execute_batch(SCHEMA)?;
+        self.migrate_preferences_table()?;
+        Ok(())
+    }
+
+    /// 把阶段 1 的单行 `reader_preferences(id=1, json)` 平滑迁移到阶段 2 的
+    /// 逐本 `reader_preferences(item_id, json)`；旧全局行迁移为 `item_id=0`。
+    fn migrate_preferences_table(&self) -> Result<()> {
+        let mut has_item_id = false;
+        let mut has_id = false;
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(reader_preferences)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for name in rows {
+                let name = name?;
+                if name == "item_id" {
+                    has_item_id = true;
+                } else if name == "id" {
+                    has_id = true;
+                }
+            }
+        }
+        if has_id && !has_item_id {
+            let legacy: Option<String> = self
+                .conn
+                .query_row("SELECT json FROM reader_preferences WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            self.conn.execute_batch(
+                "ALTER TABLE reader_preferences RENAME TO reader_preferences_legacy;
+                 CREATE TABLE reader_preferences (item_id INTEGER PRIMARY KEY, json TEXT NOT NULL);",
+            )?;
+            if let Some(j) = legacy {
+                self.conn.execute(
+                    "INSERT INTO reader_preferences (item_id, json) VALUES (0, ?1)",
+                    params![j],
+                )?;
+            }
+            self.conn
+                .execute_batch("DROP TABLE reader_preferences_legacy;")?;
+        }
         Ok(())
     }
 
@@ -313,33 +360,48 @@ impl Store {
         Ok(())
     }
 
-    // ---------- preferences ----------
+    // ---------- preferences（逐本，每本一行 JSON） ----------
 
-    /// 将整个 `ReaderPreferences` 序列化为 JSON 存到单行表。
-    pub fn save_preferences(&self, prefs: &ReaderPreferences) -> Result<()> {
+    /// 逐本保存阅读偏好（阶段 2 主路径）。
+    pub fn save_book_preferences(&self, item_id: i64, prefs: &ReaderPreferences) -> Result<()> {
         let json = serde_json::to_string(prefs)?;
         self.conn.execute(
-            "INSERT INTO reader_preferences (id, json) VALUES (1, ?1)
-             ON CONFLICT(id) DO UPDATE SET json = excluded.json",
-            params![json],
+            "INSERT INTO reader_preferences (item_id, json) VALUES (?1, ?2)
+             ON CONFLICT(item_id) DO UPDATE SET json = excluded.json",
+            params![item_id, json],
         )?;
         Ok(())
     }
 
-    pub fn load_preferences(&self) -> Result<ReaderPreferences> {
+    /// 逐本读回阅读偏好；无记录返回 `None`（调用方回退默认）。
+    pub fn load_book_preferences(&self, item_id: i64) -> Result<Option<ReaderPreferences>> {
         let json: Option<String> = self
             .conn
-            .query_row("SELECT json FROM reader_preferences WHERE id = 1", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT json FROM reader_preferences WHERE item_id = ?1",
+                params![item_id],
+                |r| r.get(0),
+            )
             .optional()?;
         match json {
-            Some(j) => Ok(serde_json::from_str(&j)?),
-            None => Ok(ReaderPreferences::default()),
+            Some(j) => Ok(Some(serde_json::from_str(&j)?)),
+            None => Ok(None),
         }
     }
 
-    // ---------- app_settings ----------
+    /// 全局（非逐本）偏好：写入 `item_id=0` 的兼容行。保留阶段 1 API。
+    pub fn save_preferences(&self, prefs: &ReaderPreferences) -> Result<()> {
+        self.save_book_preferences(0, prefs)
+    }
+
+    /// 全局偏好读取；无记录返回默认。
+    pub fn load_preferences(&self) -> Result<ReaderPreferences> {
+        Ok(self
+            .load_book_preferences(0)?
+            .unwrap_or_default())
+    }
+
+    // ---------- app_settings（KV + 类型化 JSON） ----------
 
     pub fn set_app_setting(&self, key: &str, value: &str) -> Result<()> {
         self.conn.execute(
@@ -358,6 +420,79 @@ impl Store {
             })
             .optional()?;
         Ok(v)
+    }
+
+    /// 以 JSON 写一个 KV。`serde_json` 的序列化错误归入 `StoreError::Json`。
+    pub fn set_app_json<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
+        let json = serde_json::to_string(value)?;
+        self.set_app_setting(key, &json)
+    }
+
+    /// 以 JSON 读一个 KV；缺失返回 `None`。
+    pub fn get_app_json<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        match self.get_app_setting(key)? {
+            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 应用主题（`app.themeMode` 存 "system"/"light"/"dark" 字符串）。
+    pub fn load_app_theme(&self) -> Result<ThemeMode> {
+        Ok(match self.get_app_setting(KV_APP_THEME_MODE)?.as_deref() {
+            Some("light") => ThemeMode::Light,
+            Some("dark") => ThemeMode::Dark,
+            Some("system") => ThemeMode::System,
+            _ => ThemeMode::System,
+        })
+    }
+
+    pub fn save_app_theme(&self, mode: ThemeMode) -> Result<()> {
+        let s = match mode {
+            ThemeMode::System => "system",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        };
+        self.set_app_setting(KV_APP_THEME_MODE, s)
+    }
+
+    /// Windows 按键绑定（JSON）。
+    pub fn load_input_bindings(&self) -> Result<InputBindings> {
+        Ok(self
+            .get_app_json::<InputBindings>(KV_INPUT_BINDINGS_WINDOWS)?
+            .unwrap_or_default())
+    }
+
+    pub fn save_input_bindings(&self, bindings: &InputBindings) -> Result<()> {
+        self.set_app_json(KV_INPUT_BINDINGS_WINDOWS, bindings)
+    }
+
+    /// AutoRead 偏好（JSON）。
+    pub fn load_auto_read(&self) -> Result<AutoReadPreferences> {
+        Ok(self
+            .get_app_json::<AutoReadPreferences>(KV_AUTO_READ)?
+            .unwrap_or_default()
+            .clamped())
+    }
+
+    pub fn save_auto_read(&self, prefs: &AutoReadPreferences) -> Result<()> {
+        self.set_app_json(KV_AUTO_READ, &prefs.clamped())
+    }
+
+    /// 本书阅读模式（逐本 KV）。
+    pub fn load_view_mode(&self, item_id: i64) -> Result<ReaderViewMode> {
+        Ok(match self.get_app_setting(&kv_view_mode(item_id))?.as_deref() {
+            Some("scroll") => ReaderViewMode::Scroll,
+            Some("paged") => ReaderViewMode::Paged,
+            _ => ReaderViewMode::default(),
+        })
+    }
+
+    pub fn save_view_mode(&self, item_id: i64, mode: ReaderViewMode) -> Result<()> {
+        let s = match mode {
+            ReaderViewMode::Paged => "paged",
+            ReaderViewMode::Scroll => "scroll",
+        };
+        self.set_app_setting(&kv_view_mode(item_id), s)
     }
 
     // ---------- progress（读） ----------
@@ -572,5 +707,136 @@ mod tests {
         let marks = store.list_bookmarks(id).unwrap();
         assert_eq!(marks.len(), 1);
         assert_eq!(marks[0].0, b2);
+    }
+
+    #[test]
+    fn per_book_preferences_are_isolated() {
+        let store = Store::open_in_memory().unwrap();
+        let a = store.insert_book(None, "A", None, None, "aaa").unwrap();
+        let b = store.insert_book(None, "B", None, None, "bbb").unwrap();
+
+        // 无记录时返回 None。
+        assert_eq!(store.load_book_preferences(a).unwrap(), None);
+
+        let mut pa = ReaderPreferences::default();
+        pa.font_size = 30.0;
+        let mut pb = ReaderPreferences::default();
+        pb.font_size = 13.0;
+        store.save_book_preferences(a, &pa).unwrap();
+        store.save_book_preferences(b, &pb).unwrap();
+
+        assert_eq!(store.load_book_preferences(a).unwrap().unwrap(), pa);
+        assert_eq!(store.load_book_preferences(b).unwrap().unwrap(), pb);
+        // 覆盖写。
+        pa.font_size = 15.0;
+        store.save_book_preferences(a, &pa).unwrap();
+        assert_eq!(store.load_book_preferences(a).unwrap().unwrap().font_size, 15.0);
+    }
+
+    #[test]
+    fn kv_app_theme_roundtrip() {
+        let store = Store::open_in_memory().unwrap();
+        // 默认跟随系统。
+        assert_eq!(store.load_app_theme().unwrap(), ThemeMode::System);
+        store.save_app_theme(ThemeMode::Dark).unwrap();
+        assert_eq!(store.load_app_theme().unwrap(), ThemeMode::Dark);
+        store.save_app_theme(ThemeMode::Light).unwrap();
+        assert_eq!(store.load_app_theme().unwrap(), ThemeMode::Light);
+        // 直接核对底层 KV 值。
+        assert_eq!(
+            store.get_app_setting("app.themeMode").unwrap().as_deref(),
+            Some("light")
+        );
+    }
+
+    #[test]
+    fn kv_input_bindings_roundtrip() {
+        use crate::prefs_ext::ReaderCommand;
+        let store = Store::open_in_memory().unwrap();
+        let mut b = store.load_input_bindings().unwrap();
+        assert_eq!(b.binding(ReaderCommand::NextPage), "ArrowRight");
+        b.set(ReaderCommand::NextPage, "Space");
+        b.set(ReaderCommand::OpenToc, "O");
+        store.save_input_bindings(&b).unwrap();
+        let back = store.load_input_bindings().unwrap();
+        assert_eq!(back.binding(ReaderCommand::NextPage), "Space");
+        assert_eq!(back.binding(ReaderCommand::OpenToc), "O");
+        // 底层是 JSON。
+        let raw = store
+            .get_app_setting("reader.inputBindings.windows.v1")
+            .unwrap()
+            .unwrap();
+        assert!(raw.contains("next_page"));
+    }
+
+    #[test]
+    fn kv_auto_read_roundtrip_and_clamp() {
+        use crate::prefs_ext::AutoReadPreferences;
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.load_auto_read().unwrap(), AutoReadPreferences::default());
+        let p = AutoReadPreferences {
+            vertical_speed: 88,
+            page_interval_seconds: 12,
+        };
+        store.save_auto_read(&p).unwrap();
+        assert_eq!(store.load_auto_read().unwrap(), p);
+        // 越界值落库前被 clamp。
+        let bad = AutoReadPreferences {
+            vertical_speed: 0,
+            page_interval_seconds: 0,
+        };
+        store.save_auto_read(&bad).unwrap();
+        let got = store.load_auto_read().unwrap();
+        assert_eq!(got.vertical_speed, AutoReadPreferences::SPEED_MIN);
+        assert_eq!(got.page_interval_seconds, AutoReadPreferences::INTERVAL_MIN);
+    }
+
+    #[test]
+    fn kv_view_mode_per_book() {
+        let store = Store::open_in_memory().unwrap();
+        let a = store.insert_book(None, "A", None, None, "aaa").unwrap();
+        let b = store.insert_book(None, "B", None, None, "bbb").unwrap();
+        assert_eq!(store.load_view_mode(a).unwrap(), ReaderViewMode::Paged);
+        store.save_view_mode(a, ReaderViewMode::Scroll).unwrap();
+        assert_eq!(store.load_view_mode(a).unwrap(), ReaderViewMode::Scroll);
+        // 另一本不受影响。
+        assert_eq!(store.load_view_mode(b).unwrap(), ReaderViewMode::Paged);
+    }
+
+    #[test]
+    fn migrates_legacy_single_row_preferences_table() {
+        use rusqlite::Connection;
+        // 用一个临时文件库，先建阶段 1 的旧 schema（reader_preferences id=1 单行）。
+        let path = std::env::temp_dir().join(format!(
+            "xaocen_mig_test_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE reader_preferences (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL);",
+            )
+            .unwrap();
+            let mut p = ReaderPreferences::default();
+            p.font_size = 27.0;
+            let json = serde_json::to_string(&p).unwrap();
+            conn.execute(
+                "INSERT INTO reader_preferences (id, json) VALUES (1, ?1)",
+                rusqlite::params![json],
+            )
+            .unwrap();
+        }
+        // Store::open 应自动迁移为 item_id 表，并把旧全局行迁移为 item_id=0。
+        let store = Store::open(&path).unwrap();
+        let got = store.load_preferences().unwrap();
+        assert_eq!(got.font_size, 27.0, "旧全局偏好应迁移到 item_id=0");
+        // 新表支持逐本。
+        let id = store.insert_book(None, "X", None, None, "x").unwrap();
+        let mut p2 = ReaderPreferences::default();
+        p2.font_size = 12.0;
+        store.save_book_preferences(id, &p2).unwrap();
+        assert_eq!(store.load_book_preferences(id).unwrap().unwrap().font_size, 12.0);
+        let _ = std::fs::remove_file(&path);
     }
 }

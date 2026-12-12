@@ -3801,6 +3801,7 @@ dependencies = [
  "eframe",
  "egui",
  "rfd",
+ "serde_json",
  "xaocen-core",
 ]
 

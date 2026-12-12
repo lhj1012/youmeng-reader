@@ -15,6 +15,7 @@ pub mod import;
 pub mod locator;
 pub mod paginate;
 pub mod palette;
+pub mod prefs_ext;
 pub mod search;
 pub mod settings;
 pub mod store;
@@ -23,6 +24,10 @@ pub use book::{Book, Collection, TocEntry};
 pub use locator::Locator;
 pub use paginate::paginate;
 pub use palette::{PaletteColors, ReaderPaletteId};
+pub use prefs_ext::{
+    kv_view_mode, AppSettings, AutoReadPreferences, InputBindings, ReaderCommand, ReaderViewMode,
+    KV_APP_THEME_MODE, KV_AUTO_READ, KV_INPUT_BINDINGS_WINDOWS,
+};
 pub use search::{search_text, SearchHit};
 pub use settings::{
     InfoSlot, ReaderPreferences, ScreenAwakeMode, ScreenOrientation, TextAlignment, ThemeMode,

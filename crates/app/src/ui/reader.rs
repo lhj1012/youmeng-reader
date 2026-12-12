@@ -1,17 +1,24 @@
-//! 阅读页：真实字体行粒度分页、←/→ 翻页、Aa 设置、目录 / 书签 / 搜索面板，
+//! 阅读页：真实字体行粒度分页 / 滚动两种模式、←/→ 与可绑定按键翻页、Aa 设置面板
+//! （4 分类）、目录/书签/搜索、顶/底信息栏（按 45 设置项渲染）、自动阅读，
 //! 以及进度持久化（UTF-16 偏移写回 `reading_progress`）。
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use egui::text::LayoutJob;
 use egui::{Context, Key};
+use xaocen_core::prefs_ext::{AutoReadPreferences, InputBindings, ReaderCommand, ReaderViewMode};
 use xaocen_core::search_text;
-use xaocen_core::settings::ReaderPreferences;
+use xaocen_core::settings::{InfoSlot, ReaderPreferences, TextAlignment, TimeDisplayMode};
 use xaocen_core::store::Store;
 
-use super::ReaderSession;
+use super::autorea::AutoRead;
+use super::{theme, ReaderSession};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ReaderAction {
     None,
     Back,
+    ViewModeChanged,
 }
 
 /// 保存当前进度到 `reading_progress`。
@@ -19,62 +26,96 @@ fn persist(store: &Store, sess: &ReaderSession) {
     let _ = store.update_progress(sess.book_id, sess.current_locator(), sess.progress_percent());
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ctx: &Context,
     store: &Store,
     prefs: &mut ReaderPreferences,
     sess: &mut ReaderSession,
     toast: &mut Option<String>,
+    fonts: &[String],
+    auto_read_prefs: &AutoReadPreferences,
+    auto_read: &mut AutoRead,
+    bindings: &InputBindings,
 ) -> ReaderAction {
     let mut action = ReaderAction::None;
+    let view_mode_before = sess.view_mode;
 
-    egui::TopBottomPanel::top("reader_toolbar").show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            if ui.button("← 返回书架").clicked() {
-                action = ReaderAction::Back;
-            }
-            ui.separator();
-            ui.label(egui::RichText::new(format!("《{}》", sess.title)).strong());
-            ui.separator();
-            if ui.selectable_label(sess.show_toc, "目录").clicked() {
-                sess.show_toc = !sess.show_toc;
-            }
-            if ui.selectable_label(sess.show_bookmarks, "书签").clicked() {
-                sess.show_bookmarks = !sess.show_bookmarks;
-                if sess.show_bookmarks {
-                    // 打开面板时刷新一次列表（在下方侧栏读取）。
+    // 字体选择变化时应用（失败回退默认并提示）。
+    if sess.applied_font != prefs.font_id {
+        match theme::apply_reader_font(ctx, prefs.font_id.as_deref(), &default_fonts_root()) {
+            Ok(status) => {
+                if status != "default" && !status.starts_with("loaded") {
+                    *toast = Some(format!("字体状态: {status}"));
                 }
+                sess.applied_font = prefs.font_id.clone();
             }
-            if ui.selectable_label(sess.show_search, "搜索").clicked() {
-                sess.show_search = !sess.show_search;
+            Err(e) => {
+                *toast = Some(format!("字体加载失败，回退默认：{e}"));
+                prefs.font_id = None;
+                sess.applied_font = None;
+                theme::install_cjk_fonts(ctx);
             }
-            if ui.button("Aa 设置").clicked() {
-                sess.show_settings = !sess.show_settings;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(format!(
-                    "第 {}/{} 页 · {:.1}%",
-                    sess.page_index + 1,
-                    sess.page_count().max(1),
-                    sess.progress_percent()
-                ));
+        }
+    }
+
+    // 顶部工具栏（可被 ToggleReaderControls 隐藏）。
+    if sess.show_controls {
+        egui::TopBottomPanel::top("reader_toolbar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("← 返回书架").clicked() {
+                    action = ReaderAction::Back;
+                }
+                ui.separator();
+                ui.label(egui::RichText::new(format!("《{}》", sess.title)).strong());
+                ui.separator();
+                if ui.selectable_label(sess.show_toc, "目录").clicked() {
+                    sess.show_toc = !sess.show_toc;
+                }
+                if ui.selectable_label(sess.show_bookmarks, "书签").clicked() {
+                    sess.show_bookmarks = !sess.show_bookmarks;
+                }
+                if ui.selectable_label(sess.show_search, "搜索").clicked() {
+                    sess.show_search = !sess.show_search;
+                }
+                if ui.button("Aa 设置").clicked() {
+                    sess.show_settings = !sess.show_settings;
+                }
+                let aa = if auto_read.active { "停止自动阅读" } else { "自动阅读" };
+                if ui.button(aa).clicked() {
+                    auto_read.toggle();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(format!(
+                        "第 {}/{} 页 · {:.1}%",
+                        sess.page_index + 1,
+                        sess.page_count().max(1),
+                        sess.progress_percent()
+                    ));
+                });
             });
         });
-    });
+    }
 
-    // 右侧设置面板
+    // 右侧 Aa 设置面板（4 分类 Tab）。
     if sess.show_settings {
         egui::SidePanel::right("reader_settings_panel")
             .resizable(true)
-            .default_width(320.0)
+            .default_width(340.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    super::settings_panel::show(ui, prefs);
+                    let _ = super::settings_panel::show(
+                        ui,
+                        prefs,
+                        &mut sess.settings_tab,
+                        &mut sess.view_mode,
+                        fonts,
+                    );
                 });
             });
     }
 
-    // 左侧导航面板：目录 / 书签 / 搜索（可同时显示，顺序排列）。
+    // 左侧导航面板：目录 / 书签 / 搜索。
     if sess.show_toc || sess.show_bookmarks || sess.show_search {
         egui::SidePanel::left("reader_nav_panel")
             .resizable(true)
@@ -96,73 +137,393 @@ pub fn show(
             });
     }
 
-    egui::CentralPanel::default().show(ctx, |ui| {
-        let avail = ui.available_size();
-        // 预留底部翻页条高度。
-        let text_h = (avail.y - 44.0).max(120.0);
-        sess.ensure_measured(ctx, prefs, avail.x, text_h);
+    // 键盘 + 可绑定按键命令分发。
+    dispatch_keys(ctx, store, sess, bindings, auto_read);
 
-        // 键盘 ←/→ 翻页。
-        let mut dir = 0i32;
-        ui.input(|i| {
-            if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::Space) {
-                dir = 1;
-            } else if i.key_pressed(Key::ArrowLeft) {
-                dir = -1;
+    // 自动阅读推进（每帧驱动 + 请求重绘以保持动画/计时）。
+    if auto_read.active {
+        match sess.view_mode {
+            ReaderViewMode::Paged => {
+                if auto_read.tick_paged(auto_read_prefs) {
+                    sess.next_page();
+                    persist(store, sess);
+                }
+            }
+            ReaderViewMode::Scroll => {
+                let d = auto_read.tick_scroll(auto_read_prefs);
+                sess.scroll_offset += d;
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    // 正文 + 信息栏。
+    let (fg, bg) = theme::resolve_theme(prefs);
+    // 背景不透明度：把纯色背景按 alpha 混合，拖动滑块即时可见。
+    let bg_alpha = (prefs.background_opacity.clamp(0.0, 1.0) * 255.0) as u8;
+    let bg_fill = egui::Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), bg_alpha);
+    let minimal_info = auto_read.active && prefs.show_auto_read_minimal_info;
+    egui::CentralPanel::default()
+        .frame(egui::Frame::none().fill(bg_fill))
+        .show(ctx, |ui| {
+            let full_w = ui.available_width();
+
+            // 顶部信息栏。
+            if prefs.show_top_info_bar {
+                render_info_bar(ui, prefs, sess, true, fg, minimal_info);
+            }
+
+            let bar_h = |prefs: &ReaderPreferences| {
+                let mut h = 0.0;
+                if prefs.show_top_info_bar {
+                    h += 22.0;
+                }
+                if prefs.show_bottom_info_bar {
+                    h += 22.0;
+                }
+                h
+            };
+
+            if sess.view_mode == ReaderViewMode::Paged {
+                let avail = ui.available_size();
+                let text_h = (avail.y - bar_h(prefs) - 40.0).max(120.0);
+                sess.ensure_measured(ctx, prefs, avail.x, text_h);
+                render_paged(ui, prefs, sess, fg, full_w);
+            } else {
+                render_scroll(ui, prefs, sess, fg);
+            }
+
+            // 底部信息栏。
+            if prefs.show_bottom_info_bar {
+                render_info_bar(ui, prefs, sess, false, fg, minimal_info);
             }
         });
-        if dir == 1 {
-            sess.next_page();
-            persist(store, sess);
-        } else if dir == -1 {
-            sess.prev_page();
-            persist(store, sess);
-        }
 
-        let (fg, bg) = super::theme::resolve_theme(prefs);
-        let pad_x = prefs.padding_left.max(0.0);
-        let pad_y = prefs.padding_top.max(0.0);
-        let frame = egui::Frame::none()
-            .fill(bg)
-            .inner_margin(egui::Margin::symmetric(pad_x, pad_y));
+    // 若设置面板改了阅读模式，通知外层持久化。
+    if action == ReaderAction::None && sess.view_mode != view_mode_before {
+        action = ReaderAction::ViewModeChanged;
+    }
 
-        frame.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let body = sess.current_page_text();
-            let mut rt = egui::RichText::new(body).color(fg).size(prefs.font_size);
-            if prefs.text_alignment == xaocen_core::settings::TextAlignment::Justify {
-                rt = rt.strong();
+    // 排版变化由 ensure_measured 的 LayoutSig 自动触发重排并保持 offset；
+    // prefs 变化由外层逐本持久化（见 mod.rs）。此处只需保证面板改动即时生效。
+    action
+}
+
+fn default_fonts_root() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("xaocen-rs")
+}
+
+/// 分页模式正文渲染（含字距/行高；两端对齐以“撑满宽度”近似）。
+fn render_paged(
+    ui: &mut egui::Ui,
+    prefs: &ReaderPreferences,
+    sess: &ReaderSession,
+    fg: egui::Color32,
+    avail_w: f32,
+) {
+    let body = sess.current_page_text();
+    let pad_x = prefs.padding_left.max(0.0);
+    let pad_y = prefs.padding_top.max(0.0);
+    let cfg = super::paging::PageConfig::from_prefs(
+        prefs,
+        avail_w,
+        ui.available_height().max(120.0),
+    );
+    egui::Frame::none()
+        .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
+        .show(ui, |ui| {
+            let mut job = LayoutJob::default();
+            job.wrap.max_width = (avail_w - pad_x - prefs.padding_right.max(0.0)).max(40.0);
+            let mut fmt = cfg.text_format(fg);
+            if prefs.text_alignment == TextAlignment::Justify {
+                // 近似：加大字距让行更“撑满”，不改变左对齐语义。
+                fmt.extra_letter_spacing = (prefs.letter_spacing + 0.5).max(0.0);
             }
-            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.add(egui::Label::new(rt));
+            job.append(&body, 0.0, fmt);
+            ui.label(job);
+        });
+}
+
+/// 滚动模式正文渲染（整本放在可滚动区内，autorea 驱动 `scroll_offset`）。
+fn render_scroll(
+    ui: &mut egui::Ui,
+    prefs: &ReaderPreferences,
+    sess: &mut ReaderSession,
+    fg: egui::Color32,
+) {
+    let pad_x = prefs.padding_left.max(0.0);
+    let pad_y = prefs.padding_top.max(0.0);
+    let full_w = ui.available_width();
+    let cfg = super::paging::PageConfig::from_prefs(prefs, full_w, 1000.0);
+    let text = sess.text.clone();
+    let offset = sess.scroll_offset;
+    let out = egui::ScrollArea::vertical()
+        .id_salt("reader_scroll")
+        .vertical_scroll_offset(offset)
+        .show(ui, |ui| {
+            egui::Frame::none()
+                .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
+                .show(ui, |ui| {
+                    let mut job = LayoutJob::default();
+                    job.wrap.max_width = (full_w - pad_x - prefs.padding_right.max(0.0)).max(40.0);
+                    job.append(&text, 0.0, cfg.text_format(fg));
+                    ui.label(job);
+                });
+        });
+    sess.scroll_offset = out.state.offset.y;
+}
+
+/// 渲染顶/底信息栏：只显示「开关打开」且「槽位在本行」的条目。
+fn render_info_bar(
+    ui: &mut egui::Ui,
+    prefs: &ReaderPreferences,
+    sess: &ReaderSession,
+    top: bool,
+    fg: egui::Color32,
+    minimal: bool,
+) {
+    let mut left: Vec<String> = Vec::new();
+    let mut center: Vec<String> = Vec::new();
+    let mut right: Vec<String> = Vec::new();
+
+    let push = |slot: InfoSlot, text: String, left: &mut Vec<String>, center: &mut Vec<String>, right: &mut Vec<String>| {
+        match slot {
+            InfoSlot::TopLeft | InfoSlot::BottomLeft => left.push(text),
+            InfoSlot::TopCenter | InfoSlot::BottomCenter => center.push(text),
+            InfoSlot::TopRight | InfoSlot::BottomRight => right.push(text),
+        }
+    };
+
+    // 自动阅读极简信息：只显示「本章 + 全书 %」，其余开关全部略过。
+    if minimal {
+        if let Some(title) = current_chapter_title(sess) {
+            left.push(title);
+        }
+        right.push(format!("{:.1}%", sess.progress_percent()));
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(left.join("  ")).size(12.0).color(fg));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new(right.join("  ")).size(12.0).color(fg));
             });
         });
-
-        ui.separator();
-        ui.horizontal(|ui| {
-            if ui.button("◀ 上一页").clicked() {
-                sess.prev_page();
-                persist(store, sess);
-            }
-            if ui.button("下一页 ▶").clicked() {
-                sess.next_page();
-                persist(store, sess);
-            }
+        if !top && prefs.show_bottom_info_divider {
             ui.separator();
-            ui.label(format!(
-                "第 {}/{} 页 · {:.1}%",
-                sess.page_index + 1,
-                sess.page_count().max(1),
-                sess.progress_percent()
-            ));
-            if let Some(t) = toast.as_ref() {
-                ui.separator();
-                ui.label(t);
+        }
+        return;
+    }
+
+    // 章节信息
+    if prefs.show_chapter_info {
+        let is_top = matches!(prefs.chapter_info_slot, InfoSlot::TopLeft | InfoSlot::TopCenter | InfoSlot::TopRight);
+        if is_top == top {
+            if let Some(title) = current_chapter_title(sess) {
+                push(prefs.chapter_info_slot, title, &mut left, &mut center, &mut right);
+            }
+        }
+    }
+    // 章节进度
+    if prefs.show_chapter_progress_info {
+        let is_top = matches!(prefs.chapter_progress_info_slot, InfoSlot::TopLeft | InfoSlot::TopCenter | InfoSlot::TopRight);
+        if is_top == top {
+            push(prefs.chapter_progress_info_slot, chapter_progress_text(sess), &mut left, &mut center, &mut right);
+        }
+    }
+    // 时钟
+    if prefs.show_clock_info {
+        let is_top = matches!(prefs.clock_info_slot, InfoSlot::TopLeft | InfoSlot::TopCenter | InfoSlot::TopRight);
+        if is_top == top {
+            if let Some(t) = clock_text(prefs.time_display_mode) {
+                push(prefs.clock_info_slot, t, &mut left, &mut center, &mut right);
+            }
+        }
+    }
+    // 电量（桌面端无电池，占位）
+    if prefs.show_battery_info {
+        let is_top = matches!(prefs.battery_info_slot, InfoSlot::TopLeft | InfoSlot::TopCenter | InfoSlot::TopRight);
+        if is_top == top {
+            push(prefs.battery_info_slot, "🔋 —".to_string(), &mut left, &mut center, &mut right);
+        }
+    }
+    // 全书进度
+    if prefs.show_whole_book_progress_info {
+        let is_top = matches!(prefs.whole_book_progress_info_slot, InfoSlot::TopLeft | InfoSlot::TopCenter | InfoSlot::TopRight);
+        if is_top == top {
+            push(
+                prefs.whole_book_progress_info_slot,
+                format!("{:.1}%", sess.progress_percent()),
+                &mut left,
+                &mut center,
+                &mut right,
+            );
+        }
+    }
+    // 进度信息（页码）
+    if prefs.show_progress_info {
+        let txt = format!("{}/{}", sess.page_index + 1, sess.page_count().max(1));
+        if top {
+            right.push(txt);
+        } else {
+            center.push(txt);
+        }
+    }
+    // 分隔线槽位（仅决定分隔线画在哪个槽位对应位置，此处用是否开启的开关）。
+    let show_divider = if top {
+        prefs.show_top_info_divider
+    } else {
+        prefs.show_bottom_info_divider
+    };
+
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(left.join("  ")).size(12.0).color(fg));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(egui::RichText::new(right.join("  ")).size(12.0).color(fg));
+            if !center.is_empty() {
+                ui.label(egui::RichText::new(center.join("  ")).size(12.0).color(fg));
             }
         });
     });
+    if show_divider {
+        ui.separator();
+    }
+    let _ = prefs.info_divider_slot;
+}
 
-    action
+fn current_chapter_title(sess: &ReaderSession) -> Option<String> {
+    if sess.toc.is_empty() {
+        return None;
+    }
+    let loc = sess.current_locator();
+    let mut title = &sess.toc[0].title;
+    for e in &sess.toc {
+        if e.start_char_offset <= loc {
+            title = &e.title;
+        } else {
+            break;
+        }
+    }
+    Some(title.clone())
+}
+
+fn chapter_progress_text(sess: &ReaderSession) -> String {
+    if sess.toc.is_empty() {
+        return String::new();
+    }
+    let loc = sess.current_locator();
+    // 找到当前章与其下一章起点，算章内百分比。
+    let mut start = 0usize;
+    let mut end = sess.total_units();
+    for (i, e) in sess.toc.iter().enumerate() {
+        if e.start_char_offset <= loc {
+            start = e.start_char_offset;
+            end = sess
+                .toc
+                .get(i + 1)
+                .map(|n| n.start_char_offset)
+                .unwrap_or(sess.total_units());
+        }
+    }
+    let span = end.saturating_sub(start).max(1);
+    let pct = ((loc.saturating_sub(start)) as f64 / span as f64 * 100.0).clamp(0.0, 100.0);
+    format!("本章 {pct:.0}%")
+}
+
+/// 从 `SystemTime` 取 UTC 时:分，按 `TimeDisplayMode` 格式化（无 tz crate，用 UTC）。
+fn clock_text(mode: TimeDisplayMode) -> Option<String> {
+    if mode == TimeDisplayMode::Hidden {
+        return None;
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let total_min = (secs / 60) % (24 * 60);
+    let h = (total_min / 60) as u32;
+    let m = (total_min % 60) as u32;
+    match mode {
+        TimeDisplayMode::TwentyFour => Some(format!("{h:02}:{m:02}")),
+        TimeDisplayMode::Twelve => {
+            let ampm = if h < 12 { "AM" } else { "PM" };
+            let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+            Some(format!("{h12}:{m:02} {ampm}"))
+        }
+        TimeDisplayMode::Hidden => None,
+    }
+}
+
+/// 按键分发：把 `InputBindings` 里的键映射到命令并执行。
+fn dispatch_keys(
+    ctx: &Context,
+    store: &Store,
+    sess: &mut ReaderSession,
+    bindings: &InputBindings,
+    auto_read: &mut AutoRead,
+) {
+    for cmd in ReaderCommand::ALL {
+        let name = bindings.binding(cmd);
+        let Some(key) = Key::from_name(&name) else {
+            continue;
+        };
+        let pressed = ctx.input(|i| i.key_pressed(key));
+        if !pressed {
+            continue;
+        }
+        match cmd {
+            ReaderCommand::PreviousPage => {
+                sess.prev_page();
+                persist(store, sess);
+            }
+            ReaderCommand::NextPage => {
+                sess.next_page();
+                persist(store, sess);
+            }
+            ReaderCommand::PreviousChapter => {
+                if let Some(loc) = prev_chapter_locator(sess) {
+                    sess.goto_locator(loc);
+                    persist(store, sess);
+                }
+            }
+            ReaderCommand::NextChapter => {
+                if let Some(loc) = next_chapter_locator(sess) {
+                    sess.goto_locator(loc);
+                    persist(store, sess);
+                }
+            }
+            ReaderCommand::ToggleReaderControls => {
+                sess.show_controls = !sess.show_controls;
+            }
+            ReaderCommand::OpenToc => {
+                sess.show_toc = !sess.show_toc;
+            }
+            ReaderCommand::ToggleAutoRead => {
+                auto_read.toggle();
+            }
+        }
+    }
+}
+
+fn prev_chapter_locator(sess: &ReaderSession) -> Option<usize> {
+    let loc = sess.current_locator();
+    let mut target = None;
+    for e in &sess.toc {
+        if e.start_char_offset < loc.saturating_sub(2) {
+            target = Some(e.start_char_offset);
+        } else {
+            break;
+        }
+    }
+    target
+}
+
+fn next_chapter_locator(sess: &ReaderSession) -> Option<usize> {
+    let loc = sess.current_locator();
+    sess.toc
+        .iter()
+        .find(|e| e.start_char_offset > loc)
+        .map(|e| e.start_char_offset)
 }
 
 fn toc_section(ui: &mut egui::Ui, store: &Store, sess: &mut ReaderSession) {
@@ -255,10 +616,7 @@ fn search_section(ui: &mut egui::Ui, store: &Store, sess: &mut ReaderSession) {
     ui.label(format!("命中 {} 处", sess.search_hits.len()));
     let mut jump: Option<usize> = None;
     for h in &sess.search_hits {
-        if ui
-            .add(egui::Button::new(&h.snippet).frame(false))
-            .clicked()
-        {
+        if ui.add(egui::Button::new(&h.snippet).frame(false)).clicked() {
             jump = Some(h.start_char_offset);
         }
     }
@@ -266,18 +624,4 @@ fn search_section(ui: &mut egui::Ui, store: &Store, sess: &mut ReaderSession) {
         sess.goto_locator(loc);
         persist(store, sess);
     }
-}
-
-// 说明：`estimate_chars_per_page` 已不再作为主路径；分页改为真实字体测量。
-// 保留一个简单估算以便非 GUI 场景/调试对照。
-#[allow(dead_code)]
-pub fn estimate_chars_per_page(prefs: &ReaderPreferences, width: f32, height: f32) -> usize {
-    let usable_w = (width - prefs.padding_left - prefs.padding_right).max(40.0);
-    let usable_h = (height - prefs.padding_top - prefs.padding_bottom).max(40.0);
-    let fs = prefs.font_size.max(6.0);
-    let char_w = (fs * 0.55).max(1.0);
-    let line_h = (fs * prefs.line_height).max(1.0);
-    let cols = (usable_w / char_w).floor().max(1.0);
-    let rows = (usable_h / line_h).floor().max(1.0);
-    ((cols * rows).floor() as usize).max(1)
 }

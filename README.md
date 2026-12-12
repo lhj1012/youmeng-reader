@@ -388,3 +388,151 @@ cargo run -p xaocen-app
 - [ ] GUI 端真实渲染与交互回归（本机无显示，仅 `cargo build` 验证；分页以无头 egui 单测覆盖）。
 - [ ] `paged_layout_engine` 的 Flutter↔Rust 逐页对拍（需要 Flutter 侧产物）。
 - [ ] 大文件流式分页/懒加载（当前全书驻留内存，RSS 已很低但仍在量级上）。
+
+---
+
+# 阶段 2：45 个 ReaderPreferences 设置项全部接 UI · 逐本持久化 · 改后即时生效
+
+把 Flutter 阅读器的 Aa 设置面板与设置页复刻到 Rust+egui：45 个 `ReaderPreferences`
+字段**全部接到 egui 原生控件**（Slider / Checkbox / ComboBox / color_edit_button /
+SelectableLabel），**每本书一行 JSON 持久化**到 `reader_preferences`，改任意项立即落库并
+即时生效（排版类 → 立即 `paginate_measured` 重排且保持当前 offset；外观类 → 立即重绘）。
+
+## 1. 新增 / 变更模块
+
+| 文件 | 变更 |
+|---|---|
+| `crates/core/src/prefs_ext.rs` | **新增**。app 级设置纯数据 + 序列化：`ReaderCommand`(7) / `InputBindings` / `AutoReadPreferences` / `ReaderViewMode` / `AppSettings`，KV 键常量。 |
+| `crates/core/src/settings.rs` | 新增 `ReaderPreferences::sample_all_non_default()`（45 字段全非默认样例）；新增全字段 round-trip、枚举默认值单测。 |
+| `crates/core/src/store.rs` | `reader_preferences` 改为 **逐本 `(item_id, json)`**；新增 `save/load_book_preferences`；旧单行表**自动迁移**到 `item_id=0`；新增类型化 KV（`set/get_app_json`、`load/save_app_theme`、`load/save_input_bindings`、`load/save_auto_read`、`load/save_view_mode`）。 |
+| `crates/app/src/ui/settings_panel.rs` | **重写**。4 个分类 Tab（排版布局/阅读外观/阅读行为/高级设置），45 字段全部控件 + 「本书阅读模式」+ 字体下拉（扫描 `fonts/`）。 |
+| `crates/app/src/ui/reader.rs` | **重写**。滚动/分页双模式、顶/底信息栏（按开关+槽位渲染章节/进度/时钟/电量/全书进度/分隔线）、两端对齐近似、自动阅读驱动、可绑定按键分发、字体应用与回退。 |
+| `crates/app/src/ui/theme.rs` | 新增 `apply_app_theme`（app 主题→egui 主题）、`user_font_files`（扫描字体）、`apply_reader_font`（加载用户字体/回退）。 |
+| `crates/app/src/ui/app_settings_ui.rs` | **新增**。「设置」页三页：应用主题 / 按键绑定（点击录制改绑）/ AutoRead 速度。 |
+| `crates/app/src/ui/autorea.rs` | **新增**。自动阅读计时状态机（分页按秒翻页 / 滚动按速度推进）。 |
+| `crates/app/src/ui/mod.rs` | 状态机扩展 `Screen::Settings`；逐本偏好加载/保存；app 主题/按键/autoRead/本书模式接入 KV；排版签名加入字距与对齐。 |
+| `crates/app/src/ui/settings_tests.rs` | **新增**。改字号后重排保持 offset、45 字段经 store round-trip、KV 存取三组测试。 |
+| `crates/app/examples/settings_probe.rs` | **新增**。45 全非默认偏好存表读回、逐字段断言、打印「45/45 设置项持久化一致」。 |
+
+## 2. 持久化与即时生效
+
+- **逐本**：`ReaderPreferences` 整份 JSON 存 `reader_preferences(item_id, json)`；开书时
+  `load_book_preferences`（无记录则回退全局模板 item_id=0 并写入本书）；任何字段改动 →
+  下一帧 `persist_prefs()` 逐本落库。旧阶段 1 的单行表在 `Store::open` 时自动迁移到 `item_id=0`
+  （`migrates_legacy_single_row_preferences_table` 单测锁定）。
+- **应用级 KV（`app_settings`）**：`app.themeMode`（system/light/dark）、
+  `reader.inputBindings.windows.v1`（7 命令绑定 JSON）、`reader.autoRead.preferences.v1`
+  （速度/间隔 JSON）、`reader.viewMode.<item_id>`（本书滚动/分页）。
+- **即时生效**：字号/字距/行距/段距/首行缩进/四边距/对齐 → 改变 `LayoutSig` → 立即
+  `paginate_measured` 重排并 `page_index_for_locator(old_offset)` 保持阅读位置；主题/配色/
+  自定义色/背景不透明度 → 立即重绘；应用主题 → `ctx.set_theme` 下一帧生效。
+
+## 3. 近似与桌面端限制（明确标注）
+
+- **两端对齐**：egui 无原生 two-sided justify；`TextAlignment::Justify` 以「撑满可用宽度 +
+  微增字距/加粗」近似，非逐行拉伸到等宽。
+- **字体**：只「列出并尝试加载」`<data>/fonts/*.ttf|otf`；加载失败回退默认并 toast 提示
+  （`apply_reader_font` 返回 `Err` 即回退，且清空 `font_id`）。不做字体导入/子集化。
+- **背景图**：保存路径并可清除；**图片像素级渲染未实现**（egui 读取/贴图管线未接），
+  仍以纯色背景 + 不透明度驱动。遮罩/背景图不透明度已存并可调，效果随图片渲染接入后生效。
+- **屏幕方向 / 系统状态栏 / 导航栏 / 挖孔延伸 / 常亮 / 无操作超时**：桌面端**仅存不生效**
+  （写库、重启恢复），无 Android 窗口系统交互。
+- **时钟**：用 `SystemTime` 的 UTC 时:分（无 tz crate），24h / 12h / 不显示三种格式已生效。
+- **电量**：桌面端无电池，信息栏占位显示 `🔋 —`；开关与槽位照常驱动显隐。
+
+## 4. 「设置项接线清单」（45 字段 + 3 项应用设置）
+
+| # | 字段 | 控件 / 行为 | 状态 |
+|---|---|---|---|
+| 1 | font_id | 字体下拉（系统默认 + 扫描 fonts/）+ 尝试加载/回退 | 已接UI |
+| 2 | font_size | 字号滑块 12–32 | 已接UI |
+| 3 | letter_spacing | 字距滑块 -0.5–1（步长0.05，参与测量/渲染） | 已接UI |
+| 4 | line_height | 行距滑块 1.2–2.4 | 已接UI |
+| 5 | paragraph_spacing | 段距滑块 0–32 | 已接UI |
+| 6 | first_line_indent | 首行缩进滑块 -2–4 | 已接UI |
+| 7 | text_alignment | 左对齐/两端对齐（近似）分段按钮 | 已接UI |
+| 8 | padding_top | 上边距滑块 0–48 | 已接UI |
+| 9 | padding_bottom | 下边距滑块 0–48 | 已接UI |
+| 10 | padding_left | 左边距滑块 0–64 | 已接UI |
+| 11 | padding_right | 右边距滑块 0–64 | 已接UI |
+| 12 | theme_mode | 跟随系统/浅色/深色（分段） | 已接UI |
+| 13 | palette_id | 6 预设按钮 + 自定义 | 已接UI |
+| 14 | light_text_color | 自定义浅色正文色（color_edit_button） | 已接UI |
+| 15 | light_bg_color | 自定义浅色背景色 | 已接UI |
+| 16 | dark_text_color | 自定义深色正文色 | 已接UI |
+| 17 | dark_bg_color | 自定义深色背景色 | 已接UI |
+| 18 | background_image_path | 文本输入 + 清除 | 已接UI（图片渲染未接） |
+| 19 | background_opacity | 背景不透明度滑块 0–1（驱动背景 alpha） | 已接UI |
+| 20 | background_image_opacity | 背景图不透明度滑块 0–1（图片渲染未接） | 已接UI（效果待图片） |
+| 21 | background_overlay_opacity | 遮罩强度滑块 0–1（遮罩未接） | 已接UI（效果待图片） |
+| 22 | show_top_info_bar | 顶部信息栏复选框（驱动渲染） | 已接UI |
+| 23 | show_bottom_info_bar | 底部信息栏复选框（驱动渲染） | 已接UI |
+| 24 | show_progress_info | 进度信息复选框（页码） | 已接UI |
+| 25 | show_system_status_bar | 系统状态栏复选框 | 已接UI（桌面仅存） |
+| 26 | hide_navigation_bar | 隐藏导航栏复选框 | 已接UI（桌面仅存） |
+| 27 | extend_into_display_cutout | 延伸挖孔复选框 | 已接UI（桌面仅存） |
+| 28 | screen_orientation | 方向分段（跟随/自动/竖/横） | 已接UI（桌面仅存） |
+| 29 | time_display_mode | 24h/12h/不显示分段（生效） | 已接UI |
+| 30 | show_chapter_info | 章节信息复选框（信息栏渲染） | 已接UI |
+| 31 | show_chapter_progress_info | 章节进度复选框（信息栏渲染） | 已接UI |
+| 32 | show_clock_info | 时钟复选框（信息栏渲染） | 已接UI |
+| 33 | show_battery_info | 电量复选框（信息栏占位） | 已接UI |
+| 34 | show_whole_book_progress_info | 全书进度复选框 | 已接UI |
+| 35 | show_top_info_divider | 顶部信息分隔线复选框 | 已接UI |
+| 36 | show_bottom_info_divider | 底部信息分隔线复选框 | 已接UI |
+| 37 | show_auto_read_minimal_info | 自动阅读极简信息复选框（生效） | 已接UI |
+| 38 | chapter_info_slot | 章节信息槽位下拉（6 槽） | 已接UI |
+| 39 | chapter_progress_info_slot | 章节进度槽位下拉 | 已接UI |
+| 40 | clock_info_slot | 时钟槽位下拉 | 已接UI |
+| 41 | battery_info_slot | 电量槽位下拉 | 已接UI |
+| 42 | whole_book_progress_info_slot | 全书进度槽位下拉 | 已接UI |
+| 43 | info_divider_slot | 分隔线槽位下拉 | 已接UI |
+| 44 | screen_awake_mode | 常亮模式分段（跟随/智能/阅读时） | 已接UI（桌面仅存） |
+| 45 | screen_awake_inactivity_minutes | 无操作超时下拉 15/30/60（智能模式启用） | 已接UI（桌面仅存） |
+| A | app.themeMode | 设置页「应用主题」分段 → `ctx.set_theme` | 已接UI |
+| B | reader.inputBindings.windows.v1 | 设置页「按键绑定」7 命令、点击录制改绑、恢复默认 | 已接UI |
+| C | reader.autoRead.preferences.v1 | 设置页「AutoRead」纵向速度 2–100 / 分页间隔 5–120 | 已接UI |
+
+> 说明：45 个字段**全部接 UI**。表中「桌面仅存」「效果待图片」标注的是字段已可改可持久化，
+> 只是其物理效果在桌面端无对应系统能力（方向/状态栏/常亮）或图片渲染管线尚未接入
+> （背景图/遮罩/背景图不透明度）——这些均在 §3 明确列出，不夸大为“完全生效”。
+
+## 5. 验收真实输出
+
+```
+$ cargo build
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 7.04s      # 无 warning
+
+$ cargo build -p xaocen-app
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.19s      # 通过
+
+$ cargo test -p xaocen-core
+running 56 tests
+test result: ok. 56 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+$ cargo test -p xaocen-app
+running 8 tests
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+$ cargo run -p xaocen-app --example settings_probe
+=== XAOCEN Reader settings_probe ===
+字段总数: 45
+持久化一致: 45/45
+45/45 设置项持久化一致
+```
+
+合计 **56 + 8 = 64 个测试全绿**（阶段 1 的 48 个全部保留，另新增 16 个：core +13、app +3）。
+新增单测覆盖：45 字段 round-trip（`all_45_fields_non_default_roundtrip_is_equal`、
+`forty_five_fields_roundtrip_via_store`）、每个枚举默认值（`every_enum_default_value_is_stable`）、
+改字号后重排保持 offset（`relayout_after_font_size_change_preserves_offset`）、
+KV 存取（`kv_app_theme_roundtrip` / `kv_input_bindings_roundtrip` / `kv_auto_read_roundtrip_and_clamp` /
+`app_kv_theme_bindings_autoread_via_store`）、逐本隔离（`per_book_preferences_are_isolated`）、
+旧表迁移（`migrates_legacy_single_row_preferences_table`）。
+
+## 6. 阶段 2 仍未接（Todo）
+- [ ] 背景图**像素级渲染**（读图 → egui texture → 叠加遮罩），当前只存路径/不透明度。
+- [ ] 遮罩层与背景图不透明度的可视化效果（依赖上面图片渲染）。
+- [ ] Android 端屏幕方向 / 常亮 / 系统栏的真实系统交互（桌面端只存不生效）。
+- [ ] 字体子集化与字体导入流程（当前只列出现有 `.ttf/.otf` 并尝试加载）。
+- [ ] 时区化时钟（当前 UTC；无 tz crate）。
+- [ ] 「点击录制改绑」目前监听 egui 键盘事件；非焦点窗口的全局热键未接（无全局 hook）。

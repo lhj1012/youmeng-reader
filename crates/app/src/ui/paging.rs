@@ -30,6 +30,8 @@ pub struct PageConfig {
     pub padding_right: f32,
     pub padding_top: f32,
     pub padding_bottom: f32,
+    /// 字距（relative，0 为默认；>0 加宽、<0 收紧）。用于测量与渲染。
+    pub letter_spacing: f32,
 }
 
 impl PageConfig {
@@ -45,6 +47,18 @@ impl PageConfig {
             padding_right: prefs.padding_right.max(0.0),
             padding_top: prefs.padding_top.max(0.0),
             padding_bottom: prefs.padding_bottom.max(0.0),
+            letter_spacing: prefs.letter_spacing,
+        }
+    }
+
+    /// 每段文本的 `TextFormat`（含字号、行高、字距、颜色）。
+    pub fn text_format(&self, color: Color32) -> TextFormat {
+        TextFormat {
+            font_id: FontId::proportional(self.font_size),
+            color,
+            line_height: Some(self.line_px()),
+            extra_letter_spacing: self.letter_spacing,
+            ..Default::default()
         }
     }
 
@@ -139,16 +153,7 @@ pub fn paginate_measured(
 
         let mut job = LayoutJob::default();
         job.wrap.max_width = usable_w;
-        job.append(
-            &display,
-            0.0,
-            TextFormat {
-                font_id: font.clone(),
-                color: Color32::WHITE,
-                line_height: Some(line_px),
-                ..Default::default()
-            },
-        );
+        job.append(&display, 0.0, cfg.text_format(Color32::WHITE));
         let galley = ctx.fonts(|f| f.layout_job(job));
 
         // display 字符索引 -> UTF-16 偏移前缀表。
@@ -343,6 +348,7 @@ mod tests {
             padding_right: 32.0,
             padding_top: 24.0,
             padding_bottom: 24.0,
+            letter_spacing: 0.0,
         }
     }
 

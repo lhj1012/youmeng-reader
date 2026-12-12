@@ -1,28 +1,44 @@
-//! egui 应用外壳：状态机（书架 / 阅读）+ 阅读会话（真实字体测量分页 / 进度恢复 / 目录）。
+//! egui 应用外壳：状态机（书架 / 阅读 / 设置）+ 阅读会话（真实字体测量分页 /
+//! 进度恢复 / 目录）+ 阶段 2 的「45 设置项全接 UI + 逐本持久化 + 即时生效」。
+//!
+//! 关键点：
+//! - `ReaderPreferences` 45 字段**每本书一行** JSON 存 `reader_preferences`；
+//! - 应用主题 / 按键绑定 / AutoRead / 本书阅读模式存 `app_settings` KV；
+//! - 任何设置改动立即落库并即时生效（排版类→重排保持 offset；外观类→重绘）。
 
+pub mod app_settings_ui;
+pub mod autorea;
 pub mod bookshelf;
 pub mod paging;
 pub mod reader;
 pub mod settings_panel;
 pub mod theme;
 
+#[cfg(test)]
+mod settings_tests;
+
 use std::path::PathBuf;
 
 use xaocen_core::book::Book;
 use xaocen_core::import::toc_scan::{scan_chapters, TocEntry as ScannedTocEntry};
+use xaocen_core::prefs_ext::{AutoReadPreferences, InputBindings, ReaderViewMode};
 use xaocen_core::settings::ReaderPreferences;
 use xaocen_core::store::Store;
 
 use paging::PageConfig;
+use settings_panel::SettingsTab;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Shelf,
     Reader,
+    Settings,
 }
 
 /// 布局签名：宽度/高度 + 影响分页的排版参数，任一变化即重排。
 type LayoutSig = (
+    u32,
+    u32,
     u32,
     u32,
     u32,
@@ -52,11 +68,19 @@ pub struct ReaderSession {
     pub show_toc: bool,
     pub show_bookmarks: bool,
     pub show_search: bool,
+    pub show_controls: bool,
     pub search_query: String,
     pub search_hits: Vec<xaocen_core::search::SearchHit>,
+    pub settings_tab: SettingsTab,
+    /// 本书阅读模式（分页 / 滚动）。
+    pub view_mode: ReaderViewMode,
+    /// 滚动模式下的纵向偏移（像素）。
+    pub scroll_offset: f32,
     last_layout: Option<LayoutSig>,
     /// 打开时待恢复的进度偏移（首个测量分页完成后消费）。
     pending_restore: Option<usize>,
+    /// 已应用字体（避免每帧重复 set_fonts）。
+    applied_font: Option<String>,
 }
 
 impl ReaderSession {
@@ -77,14 +101,19 @@ impl ReaderSession {
             show_toc: false,
             show_bookmarks: false,
             show_search: false,
+            show_controls: true,
             search_query: String::new(),
             search_hits: Vec::new(),
+            settings_tab: SettingsTab::Layout,
+            view_mode: ReaderViewMode::Paged,
+            scroll_offset: 0.0,
             last_layout: None,
             pending_restore: if restore_locator > 0 {
                 Some(restore_locator)
             } else {
                 None
             },
+            applied_font: None,
         }
     }
 
@@ -124,6 +153,10 @@ impl ReaderSession {
     }
 
     /// 用真实字体测量重排版（GUI 每帧按可用尺寸调用；尺寸/排版参数不变则跳过）。
+    ///
+    /// 重排后保持「当前阅读位置 `offset` 不变」：旧位置由 `self.current_locator()`
+    /// 给出，重排后定位回该偏移所在页。任何 A 类排版参数变化都会改变 `LayoutSig`
+    /// 从而触发重排。
     pub fn ensure_measured(
         &mut self,
         ctx: &egui::Context,
@@ -135,6 +168,10 @@ impl ReaderSession {
             return;
         }
         let cfg = PageConfig::from_prefs(prefs, width, height);
+        let al = match prefs.text_alignment {
+            xaocen_core::settings::TextAlignment::Left => 0u32,
+            xaocen_core::settings::TextAlignment::Justify => 1u32,
+        };
         let sig: LayoutSig = (
             width.to_bits(),
             height.to_bits(),
@@ -146,6 +183,8 @@ impl ReaderSession {
             cfg.padding_right.to_bits(),
             cfg.padding_top.to_bits(),
             cfg.padding_bottom.to_bits(),
+            cfg.letter_spacing.to_bits(),
+            al,
         );
         if self.last_layout == Some(sig) {
             return;
@@ -183,6 +222,14 @@ impl ReaderSession {
     }
 }
 
+/// 「设置」页的 Tab（应用主题 / 按键绑定 / AutoRead）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SettingsPageTab {
+    Theme,
+    KeyBindings,
+    AutoRead,
+}
+
 pub struct XaocenApp {
     pub store: Store,
     pub prefs: ReaderPreferences,
@@ -192,6 +239,16 @@ pub struct XaocenApp {
     pub toast: Option<String>,
     pub db_path: PathBuf,
     pub data_root: PathBuf,
+    /// 已扫描到的用户字体（`<data_root>/fonts/*.ttf|otf`）。
+    pub available_fonts: Vec<String>,
+    // ---- 应用级设置（app_settings KV） ----
+    pub app_theme: xaocen_core::settings::ThemeMode,
+    pub input_bindings: InputBindings,
+    pub auto_read_prefs: AutoReadPreferences,
+    pub auto_read: autorea::AutoRead,
+    /// 正在录制按键的命令。
+    pub recording_command: Option<xaocen_core::prefs_ext::ReaderCommand>,
+    pub settings_page_tab: SettingsPageTab,
 }
 
 impl XaocenApp {
@@ -207,8 +264,16 @@ impl XaocenApp {
                 Store::open_in_memory().expect("内存库初始化失败")
             }
         };
+        // 全局偏好（item_id=0）作为新书的默认模板。
         let prefs = store.load_preferences().unwrap_or_default();
         let shelf_books = store.list_books().unwrap_or_default();
+        let available_fonts = theme::user_font_files(&data_root);
+
+        // 应用级设置。
+        let app_theme = store.load_app_theme().unwrap_or_default();
+        let input_bindings = store.load_input_bindings().unwrap_or_default();
+        let auto_read_prefs = store.load_auto_read().unwrap_or_default();
+        theme::apply_app_theme(&cc.egui_ctx, app_theme);
 
         Self {
             store,
@@ -219,6 +284,25 @@ impl XaocenApp {
             toast: None,
             db_path,
             data_root,
+            available_fonts,
+            app_theme,
+            input_bindings,
+            auto_read_prefs,
+            auto_read: autorea::AutoRead::new(),
+            recording_command: None,
+            settings_page_tab: SettingsPageTab::Theme,
+        }
+    }
+
+    /// 保存当前偏好：若在阅读中则逐本存，否则存全局模板（item_id=0）。
+    fn persist_prefs(&self) {
+        match self.reader.as_ref() {
+            Some(sess) => {
+                let _ = self.store.save_book_preferences(sess.book_id, &self.prefs);
+            }
+            None => {
+                let _ = self.store.save_preferences(&self.prefs);
+            }
         }
     }
 
@@ -231,7 +315,17 @@ impl XaocenApp {
                     .find(|b| b.id == id)
                     .map(|b| b.title.clone())
                     .unwrap_or_else(|| format!("书 #{id}"));
-                // 读取历史进度并恢复到该偏移所在页。
+                // 本书偏好：有则用，无则回退全局模板（并写入本书）。
+                let prefs = match self.store.load_book_preferences(id) {
+                    Ok(Some(p)) => p,
+                    _ => {
+                        let base = self.prefs.clone();
+                        let _ = self.store.save_book_preferences(id, &base);
+                        base
+                    }
+                };
+                self.prefs = prefs;
+
                 let restore = self
                     .store
                     .get_progress(id)
@@ -240,6 +334,7 @@ impl XaocenApp {
                     .map(|(loc, _)| loc)
                     .unwrap_or(0);
                 let mut sess = ReaderSession::new(id, title.clone(), text, restore);
+                sess.view_mode = self.store.load_view_mode(id).unwrap_or_default();
                 // 若已持久化目录（例如 EPUB 的 nav/NCX），优先使用它覆盖 TXT 正则扫描结果。
                 if let Ok(entries) = self.store.list_toc_entries(id) {
                     if !entries.is_empty() {
@@ -269,6 +364,11 @@ impl XaocenApp {
             }
         }
     }
+
+    /// 把当前偏好写回全局模板（离开阅读后保持“上次设置”作为新书默认）。
+    fn snapshot_global_template(&mut self) {
+        let _ = self.store.save_preferences(&self.prefs);
+    }
 }
 
 fn default_data_root() -> PathBuf {
@@ -283,12 +383,23 @@ fn default_data_root() -> PathBuf {
 
 impl eframe::App for XaocenApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 应用主题即时生效（切换后下一帧即重绘）。
+        theme::apply_app_theme(ctx, self.app_theme);
+
         // 全局提示条
         egui::TopBottomPanel::top("global_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("XAOCEN Reader").strong());
                 ui.separator();
+                if ui.selectable_label(self.screen == Screen::Settings, "设置").clicked() {
+                    self.screen = if self.screen == Screen::Settings {
+                        Screen::Shelf
+                    } else {
+                        Screen::Settings
+                    };
+                }
                 if let Some(t) = &self.toast {
+                    ui.separator();
                     ui.label(t);
                 }
             });
@@ -306,8 +417,12 @@ impl eframe::App for XaocenApp {
                     self.open_book(id);
                 }
             }
+            Screen::Settings => {
+                self.show_settings_screen(ctx);
+            }
             Screen::Reader => {
                 let mut go_back = false;
+                let prefs_before = self.prefs.clone();
                 if let Some(sess) = self.reader.as_mut() {
                     let action = reader::show(
                         ctx,
@@ -315,23 +430,90 @@ impl eframe::App for XaocenApp {
                         &mut self.prefs,
                         sess,
                         &mut self.toast,
+                        &self.available_fonts,
+                        &self.auto_read_prefs,
+                        &mut self.auto_read,
+                        &self.input_bindings,
                     );
-                    if action == reader::ReaderAction::Back {
-                        let id = sess.book_id;
-                        let loc = sess.current_locator();
-                        let pct = sess.progress_percent();
-                        let _ = self.store.update_progress(id, loc, pct);
-                        go_back = true;
+                    match action {
+                        reader::ReaderAction::Back => {
+                            let id = sess.book_id;
+                            let loc = sess.current_locator();
+                            let pct = sess.progress_percent();
+                            let _ = self.store.update_progress(id, loc, pct);
+                            go_back = true;
+                        }
+                        reader::ReaderAction::ViewModeChanged => {
+                            let id = sess.book_id;
+                            let mode = sess.view_mode;
+                            let _ = self.store.save_view_mode(id, mode);
+                        }
+                        reader::ReaderAction::None => {}
                     }
                 } else {
                     go_back = true;
                 }
+                // 设置变化立即持久化（逐本）。
+                if self.prefs != prefs_before {
+                    self.persist_prefs();
+                }
                 if go_back {
+                    self.snapshot_global_template();
                     self.reader = None;
                     self.screen = Screen::Shelf;
                     self.shelf_books = self.store.list_books().unwrap_or_default();
                 }
             }
+        }
+    }
+}
+
+impl XaocenApp {
+    fn show_settings_screen(&mut self, ctx: &egui::Context) {
+        let mut theme_changed = false;
+        let mut bindings_changed = false;
+        let mut auto_read_changed = false;
+
+        egui::TopBottomPanel::top("settings_tabs").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.settings_page_tab, SettingsPageTab::Theme, "应用主题");
+                ui.selectable_value(
+                    &mut self.settings_page_tab,
+                    SettingsPageTab::KeyBindings,
+                    "按键绑定",
+                );
+                ui.selectable_value(&mut self.settings_page_tab, SettingsPageTab::AutoRead, "AutoRead");
+            });
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| match self.settings_page_tab {
+                SettingsPageTab::Theme => {
+                    theme_changed = app_settings_ui::app_theme_page(ui, &mut self.app_theme);
+                }
+                SettingsPageTab::KeyBindings => {
+                    bindings_changed = app_settings_ui::keybinding_page(
+                        ui,
+                        ctx,
+                        &mut self.input_bindings,
+                        &mut self.recording_command,
+                    );
+                }
+                SettingsPageTab::AutoRead => {
+                    auto_read_changed =
+                        app_settings_ui::autoread_page(ui, &mut self.auto_read_prefs);
+                }
+            });
+        });
+
+        if theme_changed {
+            let _ = self.store.save_app_theme(self.app_theme);
+        }
+        if bindings_changed {
+            let _ = self.store.save_input_bindings(&self.input_bindings);
+        }
+        if auto_read_changed {
+            let _ = self.store.save_auto_read(&self.auto_read_prefs);
         }
     }
 }
