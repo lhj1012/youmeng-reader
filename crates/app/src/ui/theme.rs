@@ -62,33 +62,39 @@ pub fn apply_app_theme(ctx: &Context, mode: ThemeMode) {
     ctx.set_theme(pref);
 }
 
-const SYSTEM_FONT_CANDIDATES: &[&str] = &[
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-    "/usr/share/fonts/truetype/arphic/uming.ttc",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    "/system/fonts/NotoSansCJK-Regular.ttc",
-];
+/// 内置 CJK 字体：Noto Sans CJK SC 子集（GB2312 常用字，SIL OFL 1.1）。
+///
+/// 由 `include_bytes!` 编进二进制，Windows / Linux 均可用，**不再依赖系统字体目录**
+/// —— 这修复了 egui 默认字体（Ubuntu-Light + NotoEmoji）不含 CJK 字形、中文显示成
+/// 方块 / 空白的问题（尤其 Windows 上原先的 Linux 系统字体路径全部失效）。
+///
+/// 路径相对本文件（`crates/app/src/ui/theme.rs`）：
+/// `../../assets/fonts/NotoSansSC-Regular.otf` -> `crates/app/assets/fonts/NotoSansSC-Regular.otf`
+const CJK_FONT: &[u8] = include_bytes!("../../assets/fonts/NotoSansSC-Regular.otf");
 
-/// 尝试从系统字体目录加载一个 CJK 字体（找不到则保持 egui 默认字体）。
+/// 构造带内置 CJK 字体的 `FontDefinitions`：
+/// - `Proportional` 家族**首位**插入 `cjk`（正文 / 界面优先用中文字体）；
+/// - `Monospace` 家族**末尾**追加 `cjk`（等宽缺字时回退到中文）。
+fn base_font_definitions() -> FontDefinitions {
+    let mut defs = FontDefinitions::default();
+    defs.font_data
+        .insert("cjk".to_owned(), FontData::from_static(CJK_FONT));
+    defs.families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "cjk".to_owned());
+    defs.families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .push("cjk".to_owned());
+    defs
+}
+
+/// 安装内置 CJK 字体到 egui 上下文（替代旧的在系统目录里找字体的逻辑）。
+///
+/// 无论默认阅读还是用户自定义字体，中文都能正常显示。
 pub fn install_cjk_fonts(ctx: &Context) {
-    for path in SYSTEM_FONT_CANDIDATES {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut defs = FontDefinitions::default();
-            defs.font_data
-                .insert("cjk".to_owned(), FontData::from_owned(bytes));
-            defs.families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .insert(0, "cjk".to_owned());
-            defs.families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .push("cjk".to_owned());
-            ctx.set_fonts(defs);
-            return;
-        }
-    }
+    ctx.set_fonts(base_font_definitions());
 }
 
 /// 扫描 `<data_root>/fonts/` 下的 `.ttf` / `.otf`，返回文件名（排序、去重）。
@@ -138,7 +144,9 @@ pub fn apply_reader_font(
         .unwrap_or(name);
     let path = data_root.join("fonts").join(safe_name);
     let bytes = std::fs::read(&path).map_err(|e| format!("读取字体 {path:?} 失败: {e}"))?;
-    let mut defs = FontDefinitions::default();
+    // 以内置 CJK 字体为基底：用户字体放 Proportional 首位，内置 cjk 退居次席作为
+    // 中文回退（用户字体若无中文字形，汉字仍能正常显示）。
+    let mut defs = base_font_definitions();
     defs.font_data
         .insert("user_font".to_owned(), FontData::from_owned(bytes));
     defs.families
