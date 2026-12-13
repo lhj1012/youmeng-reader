@@ -2,6 +2,7 @@
 
 #![allow(dead_code)]
 
+pub mod diag;
 pub mod image_util;
 pub mod ui;
 

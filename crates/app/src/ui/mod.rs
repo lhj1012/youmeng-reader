@@ -410,6 +410,8 @@ pub struct YoumengApp {
     /// 正在录制按键的命令。
     pub recording_command: Option<youmeng_core::prefs_ext::ReaderCommand>,
     pub settings_page_tab: SettingsPageTab,
+    /// 第一帧是否已写日志（`GUI: first frame rendered` + GL 版本），只写一次。
+    first_frame_logged: bool,
 }
 
 impl YoumengApp {
@@ -452,6 +454,7 @@ impl YoumengApp {
             auto_read: autorea::AutoRead::new(),
             recording_command: None,
             settings_page_tab: SettingsPageTab::Theme,
+            first_frame_logged: false,
         }
     }
 
@@ -576,7 +579,28 @@ fn default_data_root() -> PathBuf {
 }
 
 impl eframe::App for YoumengApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // 第一帧诊断：窗口真的被创建并渲染出首帧 + 打印实际 OpenGL 版本 / 渲染器。
+        // 只在第一次 update 写一次；拿不到 GL 上下文则写 unavailable 后跳过。
+        if !self.first_frame_logged {
+            self.first_frame_logged = true;
+            crate::diag::log_line("GUI: first frame rendered — window is up");
+            match frame.gl() {
+                Some(gl) => {
+                    use eframe::glow::HasContext;
+                    // get_parameter_string 是 unsafe trait 方法；此刻 GL 上下文在 update 内是当前的。
+                    let version = unsafe { gl.get_parameter_string(eframe::glow::VERSION) };
+                    let renderer = unsafe { gl.get_parameter_string(eframe::glow::RENDERER) };
+                    crate::diag::log_line(&format!(
+                        "GL: version={version} renderer={renderer}"
+                    ));
+                }
+                None => {
+                    crate::diag::log_line("GL: version probe unavailable");
+                }
+            }
+        }
+
         // 应用主题即时生效（切换后下一帧即重绘）。
         theme::apply_app_theme(ctx, self.app_theme);
 

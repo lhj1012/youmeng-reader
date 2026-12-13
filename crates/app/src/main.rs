@@ -8,49 +8,21 @@
 //! - 启动即写一条日志（版本 / exe 路径 / 数据目录 / OS / 是否 Windows）；
 //! - `eframe::run_native` 的错误也被捕获写日志，最外层失败写日志并 `exit(1)`，
 //!   保证即使起不来也一定留下可诊断的日志，而不是一闪而过。
+//!
+//! 启动自诊断（阶段 5 增强）：一次日志即可判定窗口是否创建成功、软件 OpenGL 全套 DLL
+//! 是否齐全、缺失哪个：
+//! - 6 个 DLL 完整性清单（opengl32 / libgallium_wgl / 4 个 VC 运行库），逐个写「存在 / 缺失 + 字节数」，
+//!   缺失写 `WARN: missing <name>`，末尾汇总 `DLL check: N/6 present, missing=[...]`；
+//! - 进入事件循环前写 `entering event loop...`；
+//! - 第一帧（`eframe::App::update` 首次调用）写 `GUI: first frame rendered — window is up` + `GL: version=...`；
+//! - `run_native` 返回写 `eframe exited normally` / `eframe error: <e>`。
 
 // release 构建：Windows 下以 GUI 子系统启动，避免双击弹 console 黑框。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(dead_code)]
 
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
-
+use youmeng_app::diag::{log_dll_checklist, log_line};
 use youmeng_app::YoumengApp;
-
-/// 计算日志文件路径：优先 exe 同目录的 `youmeng-reader.log`，不可写则退回临时目录。
-fn log_file_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let p = dir.join("youmeng-reader.log");
-            // 探测是否真的能创建 / 追加。
-            if OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&p)
-                .is_ok()
-            {
-                return p;
-            }
-        }
-    }
-    std::env::temp_dir().join("youmeng-reader.log")
-}
-
-/// 追加一行带时间戳的日志，并同时尝试写到 stderr（debug 构建可见）。
-fn log_line(msg: &str) {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let path = log_file_path();
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "[{ts}] {msg}");
-    }
-    eprintln!("{msg}");
-}
 
 /// 安装 panic hook：把 panic 信息 + backtrace 落到日志文件。
 fn install_panic_hook() {
@@ -64,6 +36,8 @@ fn install_panic_hook() {
 ///
 /// Windows 同目录 DLL 优先于 System32 加载；若本目录带了 Mesa 的 opengl32.dll，
 /// 即可在无 GPU 驱动（仅 OpenGL 1.1）的 RDP/虚拟机上获得 OpenGL 4.x 的 CPU 渲染。
+/// 注意：真正干活的实现是 `libgallium_wgl.dll`，仅 opengl32.dll 存在而它缺失时 GL 仍会失败，
+/// 因此这份「来源」日志之外，`log_dll_checklist()` 会给出全套 6 个 DLL 的完整清单。
 fn log_opengl_dll_source() {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -111,6 +85,8 @@ fn real_main() -> anyhow::Result<()> {
     install_panic_hook();
     write_startup_log();
     log_opengl_dll_source();
+    // 6 个 DLL 完整性清单（重点：libgallium_wgl.dll 才是 Mesa 的真正实现）。
+    log_dll_checklist();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -120,6 +96,7 @@ fn real_main() -> anyhow::Result<()> {
         ..Default::default()
     };
 
+    log_line("entering event loop...");
     match eframe::run_native(
         "Youmeng Reader (Rust MVP)",
         options,
@@ -130,7 +107,7 @@ fn real_main() -> anyhow::Result<()> {
             Ok(())
         }
         Err(e) => {
-            log_line(&format!("FATAL: eframe::run_native failed: {e}"));
+            log_line(&format!("eframe error: {e}"));
             Err(anyhow::anyhow!("eframe 启动失败: {e}"))
         }
     }
