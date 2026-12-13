@@ -423,8 +423,30 @@ impl YoumengApp {
         let store = match Store::open(&db_path) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("warning: 打开数据库 {db_path:?} 失败: {e}；回退到内存库");
-                Store::open_in_memory().expect("内存库初始化失败")
+                crate::diag::log_line(&format!(
+                    "SETUP: 打开数据库 {db_path:?} 失败: {e}；回退到内存库"
+                ));
+                match Store::open_in_memory() {
+                    Ok(s) => s,
+                    Err(e2) => {
+                        // 内存库也失败（极端场景，如运行时不可用 / OOM）：再退一步到临时目录磁盘库。
+                        // 仍失败则记录并以退出码 1 优雅收尾——绝不 `expect` panic：
+                        // Windows GUI 子系统下 panic 只会闪退、无任何可见信息。
+                        crate::diag::log_line(&format!(
+                            "SETUP: 内存库初始化失败: {e2}；尝试临时目录磁盘库"
+                        ));
+                        let fallback = std::env::temp_dir().join("youmeng-reader-fallback.db");
+                        match Store::open(&fallback) {
+                            Ok(s) => s,
+                            Err(e3) => {
+                                crate::diag::log_line(&format!(
+                                    "FATAL: 所有数据库后端均不可用: {e3}；无法启动"
+                                ));
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                }
             }
         };
         // 全局偏好（item_id=0）作为新书的默认模板。
@@ -557,9 +579,8 @@ impl YoumengApp {
             }
             other => {
                 let msg = match other {
-                    Ok(None) => "该书没有正文记录".to_string(),
+                    Ok(None) | Ok(Some(_)) => "该书没有正文记录".to_string(),
                     Err(e) => format!("读取失败: {e}"),
-                    _ => unreachable!(),
                 };
                 self.toast = Some(msg);
             }
@@ -580,6 +601,16 @@ fn default_data_root() -> PathBuf {
 
 impl eframe::App for YoumengApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // 逐帧 / 阶段日志：前 5 帧每帧都写，之后每 30 帧写一次（避免日志爆炸）。
+        // 崩溃时最后一条 stage 日志即「崩在第几帧、哪个绘制阶段」；正常退出由
+        // `eframe exited normally (frames=N)` 收尾。每行 log_line 都会关闭文件句柄，
+        // 相当于立即 flush——即使下一行之前进程被驱动崩溃终止，已写的行也已落盘。
+        let frame_no = crate::diag::bump_frame();
+        let verbose = frame_no <= 5 || frame_no % 30 == 0;
+        if verbose {
+            crate::diag::log_line(&format!("frame {frame_no} update begin"));
+        }
+
         // 第一帧诊断：窗口真的被创建并渲染出首帧 + 打印实际 OpenGL 版本 / 渲染器。
         // 只在第一次 update 写一次；拿不到 GL 上下文则写 unavailable 后跳过。
         if !self.first_frame_logged {
@@ -625,18 +656,25 @@ impl eframe::App for YoumengApp {
 
         match self.screen {
             Screen::Shelf => {
-                if let Some(id) = bookshelf::show(
+                let opened = bookshelf::show(
                     ctx,
                     &self.store,
                     &mut self.shelf_books,
                     &mut self.toast,
                     &self.data_root,
-                ) {
+                );
+                if verbose {
+                    crate::diag::log_line(&format!("frame {frame_no} shelf drawn"));
+                }
+                if let Some(id) = opened {
                     self.open_book(id);
                 }
             }
             Screen::Settings => {
                 self.show_settings_screen(ctx);
+                if verbose {
+                    crate::diag::log_line(&format!("frame {frame_no} settings drawn"));
+                }
             }
             Screen::Reader => {
                 let mut go_back = false;
@@ -653,6 +691,9 @@ impl eframe::App for YoumengApp {
                         &mut self.auto_read,
                         &self.input_bindings,
                     );
+                    if verbose {
+                        crate::diag::log_line(&format!("frame {frame_no} reader drawn"));
+                    }
                     match action {
                         reader::ReaderAction::Back => {
                             let id = sess.book_id;
@@ -682,6 +723,10 @@ impl eframe::App for YoumengApp {
                     self.shelf_books = self.store.list_books().unwrap_or_default();
                 }
             }
+        }
+
+        if verbose {
+            crate::diag::log_line(&format!("frame {frame_no} update end"));
         }
     }
 }

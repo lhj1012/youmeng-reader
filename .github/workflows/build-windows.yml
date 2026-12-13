@@ -154,6 +154,17 @@ jobs:
           }
           Get-ChildItem target\release\*.dll | Format-Table Name,Length
 
+      # 复制 Windows 启动脚本 + 运行说明到 exe 同级（随后一起打进 artifact 根）：
+      #   run-hardware.bat    —— 默认走系统/驱动 OpenGL（Mesa D3D12）；
+      #   run-software-gl.bat —— 强制 Mesa llvmpipe 纯 CPU 软件渲染，绕开部分 AMD 驱动的 D3D12 崩溃；
+      #   README-运行说明.txt —— 简要启动指引。
+      - name: Copy packaging launchers + readme next to exe
+        shell: pwsh
+        run: |
+          Copy-Item packaging\* target\release\ -Force
+          Write-Host "--- launchers / readme ---"
+          Get-ChildItem target\release\*.bat, target\release\README-*.txt | Format-Table Name,Length
+
       - name: Upload exe + Mesa/VC runtime DLLs artifact (all at zip root, same dir)
         uses: actions/upload-artifact@v4
         with:
@@ -168,4 +179,7 @@ jobs:
             target\release\vcruntime140_1.dll
             target\release\msvcp140.dll
             target\release\concrt140.dll
+            target\release\run-hardware.bat
+            target\release\run-software-gl.bat
+            target\release\README-运行说明.txt
           if-no-files-found: error

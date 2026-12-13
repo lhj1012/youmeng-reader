@@ -527,9 +527,16 @@ fn render_pdf(ctx: &Context, ui: &mut egui::Ui, sess: &mut ReaderSession, _prefs
         // 缓存策略：只保留当前页当前 scale 的纹理，切页/换 scale 立即驱逐旧纹理。
         if !sess.pdf_textures.contains_key(&key) {
             sess.pdf_textures.clear();
-            let render = {
-                let doc = sess.pdf.as_ref().unwrap();
-                crate::pdf::load_page_texture(ctx, doc, idx, scale, format!("pdf_page_{idx}"))
+            // 安全取用：此处 `sess.pdf` 一定有值（上方已 `else return`），但仍用 if let
+            // 而非 `unwrap()`，杜绝任何「首帧后路径」panic 的可能。
+            let render = match sess.pdf.as_ref() {
+                Some(doc) => {
+                    crate::pdf::load_page_texture(ctx, doc, idx, scale, format!("pdf_page_{idx}"))
+                }
+                None => {
+                    ui.centered_and_justified(|ui| ui.label("PDF 未加载"));
+                    return;
+                }
             };
             match render {
                 Ok((tex, _w, _h)) => {

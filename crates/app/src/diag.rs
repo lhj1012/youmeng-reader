@@ -11,7 +11,28 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// 已渲染帧计数：每次进入 `eframe::App::update` 就 +1。
+///
+/// 供两处使用：
+/// - 逐帧 / 阶段日志（`frame N update begin` / `frame N <stage> drawn` / `frame N update end`）；
+/// - `run_native` 退出时写 `eframe exited normally (frames=N)`。
+///
+/// 用进程级原子量而非 App 字段，是因为 `run_native` 返回后 App 已被 drop，
+/// 主函数侧仍需拿到「本次共渲染了多少帧」。
+pub static FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// 进入一帧时自增，返回本次的 1 基帧号。
+pub fn bump_frame() -> u64 {
+    FRAME_COUNT.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// 当前累计已渲染帧数。
+pub fn frames_rendered() -> u64 {
+    FRAME_COUNT.load(Ordering::Relaxed)
+}
 
 /// 必须随包放在 exe 同级的 6 个 DLL：
 /// - `opengl32.dll` + `libgallium_wgl.dll`：Mesa 软件 OpenGL（llvmpipe），无 GPU 驱动时也能拿到 GL 4.x；

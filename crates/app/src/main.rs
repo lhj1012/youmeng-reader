@@ -32,6 +32,75 @@ fn install_panic_hook() {
     }));
 }
 
+/// Windows 未处理异常（SEH）捕获：捕获 Rust panic hook **捕获不到**的
+/// 访问越界（0xC0000005）、D3D12/显卡驱动崩溃（0xC0000409 等）。
+///
+/// 这类崩溃发生在原生代码里，Rust 的 panic 机制完全不参与，进程会被内核直接结束，
+/// 表现就是「首帧后闪退、日志里没有任何 PANIC」。用 kernel32 的
+/// `SetUnhandledExceptionFilter` 注册回调，在进程被终止前把异常码与崩溃地址写进日志。
+///
+/// 仅动态声明 kernel32 的这一个符号（不引入 windows-sys 依赖），避免新增 crate。
+#[cfg(windows)]
+mod seh {
+    use std::ffi::c_void;
+
+    /// `EXCEPTION_RECORD` 的最小布局（只取本回调需要的前 4 个字段；x64 指针 8 字节）。
+    #[repr(C)]
+    struct ExceptionRecord {
+        exception_code: u32,
+        exception_flags: u32,
+        exception_record: *mut ExceptionRecord,
+        exception_address: *mut c_void,
+        number_parameters: u32,
+        // _ExceptionInformation[15] 省略：本回调不读取。
+    }
+
+    #[repr(C)]
+    struct ExceptionPointers {
+        exception_record: *mut ExceptionRecord,
+        context_record: *mut c_void,
+    }
+
+    type TopLevelExceptionFilter = unsafe extern "system" fn(*mut ExceptionPointers) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetUnhandledExceptionFilter(
+            filter: TopLevelExceptionFilter,
+        ) -> TopLevelExceptionFilter;
+    }
+
+    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+
+    unsafe extern "system" fn handle_exception(info: *mut ExceptionPointers) -> i32 {
+        if let Some(ep) = info.as_ref() {
+            if let Some(rec) = ep.exception_record.as_ref() {
+                let code = rec.exception_code;
+                let addr = rec.exception_address;
+                youmeng_app::diag::log_line(&format!(
+                    "SEH: code=0x{code:08X} addr=0x{addr:p} (unhandled exception captured)"
+                ));
+            } else {
+                youmeng_app::diag::log_line("SEH: unhandled exception (null ExceptionRecord)");
+            }
+        } else {
+            youmeng_app::diag::log_line("SEH: unhandled exception (null ExceptionPointers)");
+        }
+        // 只负责落盘；返回 CONTINUE_SEARCH 交给系统默认处理（终止进程 / 生成 dump）。
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    pub fn install() {
+        unsafe {
+            let prev = SetUnhandledExceptionFilter(handle_exception);
+            youmeng_app::diag::log_line(&format!(
+                "SEH: SetUnhandledExceptionFilter installed (prev=0x{:p})",
+                prev as *const c_void
+            ));
+        }
+    }
+}
+
 /// 诊断：检测 exe 同目录是否存在 `opengl32.dll`（Mesa llvmpipe 软件 OpenGL 兜底）。
 ///
 /// Windows 同目录 DLL 优先于 System32 加载；若本目录带了 Mesa 的 opengl32.dll，
@@ -83,6 +152,9 @@ fn write_startup_log() {
 
 fn real_main() -> anyhow::Result<()> {
     install_panic_hook();
+    // Windows：注册 SEH 未处理异常过滤器，捕获 panic hook 捕获不到的驱动 / AV 崩溃。
+    #[cfg(windows)]
+    seh::install();
     write_startup_log();
     log_opengl_dll_source();
     // 6 个 DLL 完整性清单（重点：libgallium_wgl.dll 才是 Mesa 的真正实现）。
@@ -103,7 +175,10 @@ fn real_main() -> anyhow::Result<()> {
         Box::new(|cc| Ok(Box::new(YoumengApp::new(cc)))),
     ) {
         Ok(()) => {
-            log_line("eframe exited normally");
+            log_line(&format!(
+                "eframe exited normally (frames={})",
+                youmeng_app::diag::frames_rendered()
+            ));
             Ok(())
         }
         Err(e) => {
