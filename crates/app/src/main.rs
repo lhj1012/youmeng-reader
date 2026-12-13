@@ -16,6 +16,16 @@
 //! - 进入事件循环前写 `entering event loop...`；
 //! - 第一帧（`eframe::App::update` 首次调用）写 `GUI: first frame rendered — window is up` + `GL: version=...`；
 //! - `run_native` 返回写 `eframe exited normally` / `eframe error: <e>`。
+//!
+//! GL 后端选择（阶段 7）：默认强制 Mesa **llvmpipe 软件渲染**。
+//! 实测 AMD Radeon RX 6650 XT 上随包 Mesa 26.3.1 的 **D3D12 硬件后端在首帧 present
+//! （swap）阶段崩溃**（日志停在 `frame 1 update end` 后再无 frame 2，且该崩溃绕过
+//! `SetUnhandledExceptionFilter`，无 SEH 落盘）。因此默认改成纯 CPU 的 llvmpipe：
+//! - 默认（无参数、无环境变量）→ `GALLIUM_DRIVER=llvmpipe` + `LIBGL_ALWAYS_SOFTWARE=1`；
+//! - 想用显卡加速 → 命令行加 `--hardware`，或设 `YOUMENG_GL=d3d12` / `YOUMENG_GL=hardware`
+//!   （大小写不敏感），此时不改写这两个变量，交给 Mesa 自选后端（D3D12）。
+//! 必须在 `eframe::run_native`（即加载 opengl32.dll / 创建 GL 上下文）**之前**设置，
+//! 因为 Mesa 在 DLL 初始化时读取这些环境变量。
 
 // release 构建：Windows 下以 GUI 子系统启动，避免双击弹 console 黑框。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -150,11 +160,67 @@ fn write_startup_log() {
     log_line(&format!("data_dir {state}: {}", data_root.display()));
 }
 
+/// 判定本次运行是否**显式**要求走硬件 OpenGL（Mesa D3D12 后端）。
+///
+/// 两种覆盖方式（任一命中即视为「硬件」）：
+/// - 命令行参数含 `--hardware`（也不接受 `-h`，避免与 help 冲突）；
+/// - 环境变量 `YOUMENG_GL` 取值为 `d3d12` / `hardware`（大小写不敏感，允许首尾空白）。
+///
+/// 除此之外一律默认软件渲染：这是阶段 7 修复的核心——首帧 present 阶段崩溃
+/// 只发生在 D3D12 后端，llvmpipe 不受影响。
+fn wants_hardware_gl() -> bool {
+    if std::env::args().skip(1).any(|a| a == "--hardware") {
+        return true;
+    }
+    match std::env::var("YOUMENG_GL") {
+        Ok(v) => {
+            let v = v.trim().to_ascii_lowercase();
+            v == "d3d12" || v == "hardware"
+        }
+        Err(_) => false,
+    }
+}
+
+/// 在加载 `opengl32.dll` / 创建 GL 上下文**之前**决定 Mesa 后端，并写日志。
+///
+/// Mesa 在 DLL 初始化阶段读取环境变量，所以这段必须放在 `eframe::run_native` 之前，
+/// 越早越好（本函数在 `real_main` 里紧跟 panic hook / SEH 之后调用）。
+///
+/// - 默认：`GALLIUM_DRIVER=llvmpipe` + `LIBGL_ALWAYS_SOFTWARE=1` → 纯 CPU 软件渲染；
+/// - `--hardware` 或 `YOUMENG_GL=d3d12|hardware`：不改写这两个变量，保留用户/系统环境，
+///   让 Mesa 自选真实硬件后端（本机即 D3D12 on AMD RX 6650 XT）。
+fn select_gl_backend() {
+    let hardware = wants_hardware_gl();
+    if hardware {
+        // 硬件分支：不主动设置/清除软件变量。若用户外层 bat 已设了软件变量，
+        // 尊重其显式设置（`--hardware` 只表示「别强制软件」，不强行抢回硬件）。
+        let how = if std::env::args().skip(1).any(|a| a == "--hardware") {
+            "--hardware"
+        } else {
+            "YOUMENG_GL"
+        };
+        log_line(&format!("GL backend: d3d12 (hardware, requested via {how})"));
+        return;
+    }
+
+    // 软件分支（默认）。本工程 edition = 2021（见 workspace Cargo.toml），
+    // `std::env::set_var` 在该 edition 下仍是安全函数，无需 `unsafe`。
+    // —— 若日后升级到 edition 2024，此处需改为 `unsafe { std::env::set_var(..) }`：
+    //    因为 Rust 1.80+ 将 set_var/remove_var 标为 unsafe（其它线程读 env 会造成数据竞争）。
+    //    本调用发生在 `main` 最开始、尚未创建任何线程 / 加载 GL，单线程写入是安全的。
+    std::env::set_var("GALLIUM_DRIVER", "llvmpipe");
+    std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
+    log_line("GL backend: llvmpipe (software, default)");
+    log_line("GL backend: set GALLIUM_DRIVER=llvmpipe LIBGL_ALWAYS_SOFTWARE=1");
+}
+
 fn real_main() -> anyhow::Result<()> {
     install_panic_hook();
     // Windows：注册 SEH 未处理异常过滤器，捕获 panic hook 捕获不到的驱动 / AV 崩溃。
     #[cfg(windows)]
     seh::install();
+    // 关键顺序：必须在 run_native（加载 opengl32.dll / 建 GL 上下文）之前决定后端。
+    select_gl_backend();
     write_startup_log();
     log_opengl_dll_source();
     // 6 个 DLL 完整性清单（重点：libgallium_wgl.dll 才是 Mesa 的真正实现）。
