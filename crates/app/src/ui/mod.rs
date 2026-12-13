@@ -101,6 +101,8 @@ pub struct ReaderSession {
     pub show_bookmarks: bool,
     pub show_search: bool,
     pub show_controls: bool,
+    /// 最近一次用户交互时刻：控制条显示后 4 秒无操作自动隐藏（见 reader.rs）。
+    pub last_interaction: std::time::Instant,
     pub search_query: String,
     pub search_hits: Vec<youmeng_core::search::SearchHit>,
     pub settings_tab: SettingsTab,
@@ -153,7 +155,8 @@ impl ReaderSession {
             show_toc: false,
             show_bookmarks: false,
             show_search: false,
-            show_controls: true,
+            show_controls: false,
+            last_interaction: std::time::Instant::now(),
             search_query: String::new(),
             search_hits: Vec::new(),
             settings_tab: SettingsTab::Layout,
@@ -208,7 +211,8 @@ impl ReaderSession {
             show_toc: false,
             show_bookmarks: false,
             show_search: false,
-            show_controls: true,
+            show_controls: false,
+            last_interaction: std::time::Instant::now(),
             search_query: String::new(),
             search_hits: Vec::new(),
             settings_tab: SettingsTab::Layout,
@@ -428,6 +432,13 @@ pub struct YoumengApp {
 impl YoumengApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install_cjk_fonts(&cc.egui_ctx);
+        // 视觉负载：关闭抗锯齿羽化（feathering），并把羽化半径压到 0，
+        // 降低每帧镶嵌（tessellation）开销，纯色 UI 下视觉差异极小。
+        // 注：egui 0.29 / epaint 的 TessellationOptions 无 dithering 字段（版本差异）。
+        cc.egui_ctx.tessellation_options_mut(|t| {
+            t.feathering = false;
+            t.feathering_size_in_pixels = 0.0;
+        });
 
         let data_root = default_data_root();
         let db_path = data_root.join("library.db");
@@ -612,12 +623,17 @@ fn default_data_root() -> PathBuf {
 
 impl eframe::App for YoumengApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        // 逐帧 / 阶段日志：前 5 帧每帧都写，之后每 30 帧写一次（避免日志爆炸）。
-        // 崩溃时最后一条 stage 日志即「崩在第几帧、哪个绘制阶段」；正常退出由
-        // `eframe exited normally (frames=N)` 收尾。每行 log_line 都会关闭文件句柄，
-        // 相当于立即 flush——即使下一行之前进程被驱动崩溃终止，已写的行也已落盘。
+        // 逐帧 / 阶段日志：默认关闭（见下方 verbose 判断），仅在 debug 构建或
+        // YOUMENG_DIAG=1 时按「前 5 帧 + 每 30 帧」采样。崩溃时最后一条 stage 日志
+        // 即「崩在第几帧、哪个绘制阶段」；正常退出由 `eframe exited normally (frames=N)` 收尾。
         let frame_no = crate::diag::bump_frame();
-        let verbose = frame_no <= 5 || frame_no % 30 == 0;
+        // 逐帧 / 阶段日志默认关闭：每帧写文件是持续的同步 I/O，是明显的卡顿来源。
+        // 仅在 debug 构建，或显式设置环境变量 YOUMENG_DIAG=1 时，按「前 5 帧 + 每 30 帧」
+        // 采样开启。发布版（release 且未设 YOUMENG_DIAG）不写逐帧日志；
+        // 启动日志、panic、首帧、错误日志不受此开关影响。
+        let diag_enabled = cfg!(debug_assertions)
+            || std::env::var("YOUMENG_DIAG").ok().as_deref() == Some("1");
+        let verbose = diag_enabled && (frame_no <= 5 || frame_no % 30 == 0);
         if verbose {
             crate::diag::log_line(&format!("frame {frame_no} update begin"));
         }

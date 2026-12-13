@@ -2,7 +2,7 @@
 //! （4 分类）、目录/书签/搜索、顶/底信息栏（按 45 设置项渲染）、自动阅读，
 //! 以及进度持久化（UTF-16 偏移写回 `reading_progress`）。
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use egui::text::LayoutJob;
 use egui::{Context, Key};
@@ -57,6 +57,21 @@ pub fn show(
 ) -> ReaderAction {
     let mut action = ReaderAction::None;
     let view_mode_before = sess.view_mode;
+
+    // 交互检测：任意点击 / 按压 / 滚动 / 按键都视为「有操作」。
+    // 控制条显示时据此重置自动隐藏计时（翻页、缩放、开目录、书签、设置等都会命中）。
+    let now = Instant::now();
+    let user_active = ctx.input(|i| {
+        i.pointer.any_click()
+            || i.pointer.any_pressed()
+            || i.raw_scroll_delta.length() > 0.01
+            || i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
+    });
+    if user_active && sess.show_controls {
+        sess.last_interaction = now;
+    }
 
     // PDF：Ctrl + 滚轮调整缩放倍率（影响渲染分辨率）。
     if sess.format.is_pdf() {
@@ -306,19 +321,37 @@ pub fn show(
                 render_info_bar(ui, prefs, sess, false, fg, minimal_info);
             }
 
-            // 点按正文区域恢复 chrome（仅在隐藏时生效，对齐 Flutter 中央点按显隐）。
-            if !sess.show_controls
-                && ui
-                    .interact(
-                        ui.min_rect(),
-                        egui::Id::new("reader_body_tap"),
-                        egui::Sense::click(),
-                    )
-                    .clicked()
-            {
-                sess.show_controls = true;
+            // 点按正文区域切换 chrome 显隐：press+release 在正文内且未拖动才算点击。
+            // 用原始指针事件判断，不注册覆盖式交互控件，避免与滚动 / 翻页 / 选择冲突。
+            let body_rect = ui.max_rect();
+            let tapped = ui.input(|i| {
+                i.pointer.any_click()
+                    && i.pointer
+                        .interact_pos()
+                        .map(|pos| body_rect.contains(pos))
+                        .unwrap_or(false)
+            });
+            if tapped {
+                sess.show_controls = !sess.show_controls;
+                if sess.show_controls {
+                    sess.last_interaction = Instant::now();
+                }
+                ctx.request_repaint();
             }
         });
+
+    // 控制条自动隐藏：显示后 4 秒无操作即隐藏。用 request_repaint_after 精确唤醒，
+    // 不做持续重绘（仅在有计时需求时才申请一次未来重绘）。
+    if sess.show_controls {
+        const HIDE_AFTER: Duration = Duration::from_secs(4);
+        let elapsed = Instant::now().saturating_duration_since(sess.last_interaction);
+        if elapsed >= HIDE_AFTER {
+            sess.show_controls = false;
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(HIDE_AFTER - elapsed);
+        }
+    }
 
     // 若设置面板改了阅读模式，通知外层持久化。
     if action == ReaderAction::None && sess.view_mode != view_mode_before {
@@ -416,11 +449,16 @@ fn render_paged(
                         // 只在落到当前页时才解码。
                         if let Some(p) = &path {
                             if !sess.image_textures.contains_key(p) {
-                                if let Ok((tex, _, _)) = crate::image_util::load_image_texture(
-                                    ui.ctx(),
-                                    p,
-                                    format!("epub_img_{image_index}"),
-                                ) {
+                                let ppp = ui.ctx().pixels_per_point();
+                                if let Ok((tex, _, _)) =
+                                    crate::image_util::load_image_texture_scaled(
+                                        ui.ctx(),
+                                        p,
+                                        format!("epub_img_{image_index}"),
+                                        (*width * ppp).max(1.0),
+                                        (*height * ppp).max(1.0),
+                                    )
+                                {
                                     sess.image_textures.insert(p.clone(), tex);
                                 }
                             }
@@ -532,11 +570,14 @@ fn render_scroll(
                                     };
                                     if let Some(p) = &path {
                                         if !sess.image_textures.contains_key(p) {
+                                            let ppp = ui.ctx().pixels_per_point();
                                             if let Ok((tex, _, _)) =
-                                                crate::image_util::load_image_texture(
+                                                crate::image_util::load_image_texture_scaled(
                                                     ui.ctx(),
                                                     p,
                                                     format!("epub_img_{image_index}"),
+                                                    (*width * ppp).max(1.0),
+                                                    (*height * ppp).max(1.0),
                                                 )
                                             {
                                                 sess.image_textures.insert(p.clone(), tex);
@@ -889,6 +930,9 @@ fn dispatch_keys(
             }
             ReaderCommand::ToggleReaderControls => {
                 sess.show_controls = !sess.show_controls;
+                if sess.show_controls {
+                    sess.last_interaction = Instant::now();
+                }
             }
             ReaderCommand::OpenToc => {
                 sess.show_toc = !sess.show_toc;

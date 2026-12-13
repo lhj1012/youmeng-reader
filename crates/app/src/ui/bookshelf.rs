@@ -1,4 +1,4 @@
-//! 书架页：列出书籍（标题 + 作者 + 进度%），「导入 TXT」走完整导入链路
+//! 书架页：列出书籍（标题 + 作者 + 进度%），「导入书籍」按扩展名分流到 TXT / EPUB / PDF。
 //! （编码检测→规范化→落盘→入库→章节持久化）。
 
 use std::path::Path;
@@ -34,20 +34,9 @@ pub fn show(
                 .color(p.on_surface),
         );
         ui.add_space(12.0);
-        if widgets::filled_button(ui, &p, "导入 TXT").clicked() {
-            import_txt(store, books, toast, data_root);
-        }
-        if widgets::outlined_button(ui, &p, "导入 EPUB").clicked() {
-            import_epub(store, books, toast, data_root);
-        }
-        if widgets::outlined_button(ui, &p, "导入 PDF").clicked() {
-            import_pdf(store, books, toast, data_root);
-        }
-        if widgets::outlined_button(ui, &p, "新建书单").clicked() {
-            match store.insert_collection("未命名书单", 0) {
-                Ok(_) => *toast = Some("已新建书单".to_string()),
-                Err(e) => *toast = Some(format!("新建书单失败: {e}")),
-            }
+        // 单按钮导入：按扩展名自动分流到 TXT / EPUB / PDF。
+        if widgets::filled_button(ui, &p, "导入书籍").clicked() {
+            import_book(store, books, toast, data_root);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
@@ -65,7 +54,7 @@ pub fn show(
         ui.add_space(48.0);
         ui.vertical_centered(|ui| {
             ui.label(
-                egui::RichText::new("书架为空，点击「导入 TXT」添加第一本书。")
+                egui::RichText::new("书架为空，点击「导入书籍」添加第一本书。")
                     .size(tokens::FONT_BODY_MEDIUM)
                     .color(p.on_surface_variant),
             );
@@ -257,15 +246,47 @@ fn stable_hash(value: &str) -> usize {
     hash as usize
 }
 
-fn import_txt(store: &Store, books: &mut Vec<Book>, toast: &mut Option<String>, data_root: &Path) {
+/// 「导入书籍」统一入口：只弹一次文件选择（txt/epub/pdf 过滤），按扩展名分流到
+/// 现有 TXT / EPUB / PDF 导入实现。未知后缀不崩：写诊断日志 + UI toast 提示。
+fn import_book(store: &Store, books: &mut Vec<Book>, toast: &mut Option<String>, data_root: &Path) {
     let picked = rfd::FileDialog::new()
-        .add_filter("文本文件", &["txt", "TXT"])
+        .add_filter("书籍", &["txt", "epub", "pdf"])
         .pick_file();
     let Some(path) = picked else {
         *toast = Some("已取消导入".to_string());
         return;
     };
-    let bytes = match std::fs::read(&path) {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "txt" => import_txt_path(store, books, toast, data_root, &path),
+        "epub" => import_epub_path(store, books, toast, data_root, &path),
+        "pdf" => import_pdf_path(store, books, toast, data_root, &path),
+        other => {
+            crate::diag::log_line(&format!(
+                "import rejected: unknown extension {:?} for {}",
+                other,
+                path.display()
+            ));
+            *toast = Some(format!(
+                "无法识别的书籍格式「{}」，仅支持 TXT / EPUB / PDF",
+                if other.is_empty() { "无扩展名" } else { other }
+            ));
+        }
+    }
+}
+
+fn import_txt_path(
+    store: &Store,
+    books: &mut Vec<Book>,
+    toast: &mut Option<String>,
+    data_root: &Path,
+    path: &Path,
+) {
+    let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) => {
             *toast = Some(format!("读取失败: {e}"));
@@ -313,15 +334,14 @@ fn import_txt(store: &Store, books: &mut Vec<Book>, toast: &mut Option<String>, 
     }
 }
 
-fn import_epub(store: &Store, books: &mut Vec<Book>, toast: &mut Option<String>, data_root: &Path) {
-    let picked = rfd::FileDialog::new()
-        .add_filter("EPUB 电子书", &["epub", "EPUB"])
-        .pick_file();
-    let Some(path) = picked else {
-        *toast = Some("已取消导入".to_string());
-        return;
-    };
-    let imp = match youmeng_core::import::import_epub_file(&path, data_root) {
+fn import_epub_path(
+    store: &Store,
+    books: &mut Vec<Book>,
+    toast: &mut Option<String>,
+    data_root: &Path,
+    path: &Path,
+) {
+    let imp = match youmeng_core::import::import_epub_file(path, data_root) {
         Ok(v) => v,
         Err(e) => {
             *toast = Some(format!("EPUB 导入失败: {e}"));
@@ -373,15 +393,14 @@ fn import_epub(store: &Store, books: &mut Vec<Book>, toast: &mut Option<String>,
 }
 
 #[cfg(feature = "pdf")]
-fn import_pdf(store: &Store, books: &mut Vec<Book>, toast: &mut Option<String>, data_root: &Path) {
-    let picked = rfd::FileDialog::new()
-        .add_filter("PDF 文档", &["pdf", "PDF"])
-        .pick_file();
-    let Some(path) = picked else {
-        *toast = Some("已取消导入".to_string());
-        return;
-    };
-    let imp = match youmeng_core::import::import_pdf_file(&path, data_root) {
+fn import_pdf_path(
+    store: &Store,
+    books: &mut Vec<Book>,
+    toast: &mut Option<String>,
+    data_root: &Path,
+    path: &Path,
+) {
+    let imp = match youmeng_core::import::import_pdf_file(path, data_root) {
         Ok(v) => v,
         Err(e) => {
             *toast = Some(format!("PDF 导入失败: {e}"));
@@ -402,6 +421,12 @@ fn import_pdf(store: &Store, books: &mut Vec<Book>, toast: &mut Option<String>, 
 }
 
 #[cfg(not(feature = "pdf"))]
-fn import_pdf(_store: &Store, _books: &mut Vec<Book>, toast: &mut Option<String>, _data_root: &Path) {
+fn import_pdf_path(
+    _store: &Store,
+    _books: &mut Vec<Book>,
+    toast: &mut Option<String>,
+    _data_root: &Path,
+    _path: &Path,
+) {
     *toast = Some("当前构建未启用 PDF 支持".to_string());
 }

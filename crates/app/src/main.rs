@@ -229,8 +229,12 @@ fn real_main() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([960.0, 720.0])
-            .with_min_inner_size([480.0, 360.0])
             .with_title("Youmeng Reader (Rust MVP)"),
+        // 视觉负载：关闭多重采样抗锯齿（multisampling=0）、垂直同步（vsync=false）
+        // 与帧缓冲抖动（dithering=false，减少 banding 的同时省一点像素运算）。
+        multisampling: 0,
+        vsync: false,
+        dithering: false,
         ..Default::default()
     };
 

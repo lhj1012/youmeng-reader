@@ -34,6 +34,33 @@ pub fn load_image_texture<P: AsRef<Path>>(
     Ok((tex, w, h))
 }
 
+/// 按目标显示尺寸加载图片：若原图大于 `max_w × max_h`，先等比缩小再上传纹理，
+/// 避免把超大原图整份解码并上传成巨大的 GPU 纹理（书架封面 / EPUB 插图尤其明显）。
+pub fn load_image_texture_scaled<P: AsRef<Path>>(
+    ctx: &egui::Context,
+    path: P,
+    name: impl Into<String>,
+    max_w: f32,
+    max_h: f32,
+) -> Result<(egui::TextureHandle, u32, u32)> {
+    let path = path.as_ref();
+    let mut img = image::open(path)
+        .with_context(|| format!("打开图片失败: {}", path.display()))?;
+    let (w0, h0) = (img.width(), img.height());
+    let max_w = max_w.max(1.0).round() as u32;
+    let max_h = max_h.max(1.0).round() as u32;
+    if w0 > max_w || h0 > max_h {
+        // resize 会保持宽高比，结果落在 max_w × max_h 之内。
+        img = img.resize(max_w, max_h, image::imageops::FilterType::Triangle);
+    }
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let teximg =
+        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba.into_raw());
+    let tex = ctx.load_texture(name, teximg, egui::TextureOptions::LINEAR);
+    Ok((tex, w, h))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
