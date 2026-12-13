@@ -13,9 +13,12 @@ pub mod paging;
 pub mod reader;
 pub mod settings_panel;
 pub mod theme;
+pub mod widgets;
 
 #[cfg(test)]
 mod settings_tests;
+#[cfg(test)]
+mod theme_tests;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -32,8 +35,16 @@ use settings_panel::SettingsTab;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Shelf,
+    Me,
     Reader,
     Settings,
+}
+
+/// 「我的」页可触发的动作（在读 UI 时不直接改 self，返回后统一处理）。
+enum MeAction {
+    None,
+    OpenShelf,
+    OpenSettings(SettingsPageTab),
 }
 
 /// 布局签名：宽度/高度 + 影响分页的排版参数，任一变化即重排。
@@ -635,39 +646,42 @@ impl eframe::App for YoumengApp {
         // 应用主题即时生效（切换后下一帧即重绘）。
         theme::apply_app_theme(ctx, self.app_theme);
 
-        // 全局提示条
-        egui::TopBottomPanel::top("global_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Youmeng Reader").strong());
-                ui.separator();
-                if ui.selectable_label(self.screen == Screen::Settings, "设置").clicked() {
-                    self.screen = if self.screen == Screen::Settings {
-                        Screen::Shelf
-                    } else {
-                        Screen::Settings
-                    };
-                }
-                if let Some(t) = &self.toast {
-                    ui.separator();
-                    ui.label(t);
-                }
-            });
-        });
+        // 全局 toast（底部细条，仅有提示时显示，可点「知道了」清除）。
+        if let Some(t) = self.toast.clone() {
+            let p = theme::current_palette(ctx);
+            let mut clear = false;
+            egui::TopBottomPanel::bottom("toast_bar")
+                .frame(egui::Frame::none().fill(p.surface_container).inner_margin(egui::Margin {
+                    left: 16.0,
+                    right: 16.0,
+                    top: 6.0,
+                    bottom: 6.0,
+                }))
+                .show(ctx, |ui| {
+                    let p = theme::current_palette(ui.ctx());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(t.clone())
+                                .size(theme::tokens::FONT_BODY_SMALL)
+                                .color(p.on_surface_variant),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if widgets::outlined_button(ui, &p, "知道了").clicked() {
+                                clear = true;
+                            }
+                        });
+                    });
+                });
+            if clear {
+                self.toast = None;
+            }
+        }
 
         match self.screen {
-            Screen::Shelf => {
-                let opened = bookshelf::show(
-                    ctx,
-                    &self.store,
-                    &mut self.shelf_books,
-                    &mut self.toast,
-                    &self.data_root,
-                );
+            Screen::Shelf | Screen::Me => {
+                self.show_shell(ctx);
                 if verbose {
-                    crate::diag::log_line(&format!("frame {frame_no} shelf drawn"));
-                }
-                if let Some(id) = opened {
-                    self.open_book(id);
+                    crate::diag::log_line(&format!("frame {frame_no} shell drawn"));
                 }
             }
             Screen::Settings => {
@@ -732,42 +746,197 @@ impl eframe::App for YoumengApp {
 }
 
 impl YoumengApp {
+    /// 一级外壳：桌面（≥720）用左侧栏，窄屏用底部导航条；内容为书架或「我的」。
+    fn show_shell(&mut self, ctx: &egui::Context) {
+        let is_desktop = ctx.screen_rect().width() >= theme::tokens::DESKTOP_BREAKPOINT;
+        let p = theme::current_palette(ctx);
+        let current = self.screen;
+        let mut nav_to: Option<Screen> = None;
+
+        if is_desktop {
+            egui::SidePanel::left("shell_sidebar")
+                .frame(egui::Frame::none().fill(p.surface_container).inner_margin(egui::Margin {
+                    left: 12.0,
+                    right: 12.0,
+                    top: 16.0,
+                    bottom: 16.0,
+                }))
+                .exact_width(theme::tokens::SIDEBAR_WIDTH)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    let p = theme::current_palette(ui.ctx());
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("◈").size(26.0).color(p.primary));
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("Youmeng Reader")
+                                .size(theme::tokens::FONT_TITLE_SMALL)
+                                .strong()
+                                .color(p.on_surface),
+                        );
+                    });
+                    ui.add_space(20.0);
+                    if widgets::sidebar_item(ui, &p, "📚", "书架", current == Screen::Shelf).clicked() {
+                        nav_to = Some(Screen::Shelf);
+                    }
+                    ui.add_space(4.0);
+                    if widgets::sidebar_item(ui, &p, "👤", "我的", current == Screen::Me).clicked() {
+                        nav_to = Some(Screen::Me);
+                    }
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("本地阅读")
+                                .size(theme::tokens::FONT_BODY_SMALL)
+                                .color(p.on_surface_variant),
+                        );
+                    });
+                });
+        } else {
+            egui::TopBottomPanel::bottom("shell_bottom_nav")
+                .frame(egui::Frame::none().fill(p.surface).inner_margin(egui::Margin {
+                    left: 8.0,
+                    right: 8.0,
+                    top: 4.0,
+                    bottom: 4.0,
+                }))
+                .show(ctx, |ui| {
+                    let p = theme::current_palette(ui.ctx());
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - 8.0) / 2.0;
+                        if shell_bottom_item(ui, &p, w, "📚", "书架", current == Screen::Shelf) {
+                            nav_to = Some(Screen::Shelf);
+                        }
+                        if shell_bottom_item(ui, &p, w, "👤", "我的", current == Screen::Me) {
+                            nav_to = Some(Screen::Me);
+                        }
+                    });
+                });
+        }
+
+        let pad = if is_desktop { 24.0 } else { 16.0 };
+        let books_len = self.shelf_books.len();
+        let mut opened: Option<i64> = None;
+        let mut me_action = MeAction::None;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(p.background).inner_margin(egui::Margin {
+                left: pad,
+                right: pad,
+                top: pad,
+                bottom: pad,
+            }))
+            .show(ctx, |ui| {
+                match current {
+                    Screen::Shelf => {
+                        opened = bookshelf::show(
+                            ui,
+                            &self.store,
+                            &mut self.shelf_books,
+                            &mut self.toast,
+                            &self.data_root,
+                        );
+                    }
+                    Screen::Me => {
+                        let p = theme::current_palette(ui.ctx());
+                        me_action = me_surface(ui, &p, books_len);
+                    }
+                    _ => {}
+                }
+            });
+
+        if let Some(s) = nav_to {
+            self.screen = s;
+        }
+        match me_action {
+            MeAction::OpenShelf => self.screen = Screen::Shelf,
+            MeAction::OpenSettings(tab) => {
+                self.settings_page_tab = tab;
+                self.screen = Screen::Settings;
+            }
+            MeAction::None => {}
+        }
+        if let Some(id) = opened {
+            self.open_book(id);
+        }
+    }
+
     fn show_settings_screen(&mut self, ctx: &egui::Context) {
+        let p = theme::current_palette(ctx);
+        let mut back = false;
+        let mut new_tab = self.settings_page_tab;
+        egui::TopBottomPanel::top("settings_top")
+            .frame(egui::Frame::none().fill(p.surface).inner_margin(egui::Margin {
+                left: 12.0,
+                right: 12.0,
+                top: 8.0,
+                bottom: 8.0,
+            }))
+            .show(ctx, |ui| {
+                let p = theme::current_palette(ui.ctx());
+                ui.horizontal(|ui| {
+                    if widgets::chrome_icon_button(ui, &p, "←", false).clicked() {
+                        back = true;
+                    }
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new("阅读设置")
+                            .size(theme::tokens::FONT_TITLE_MEDIUM)
+                            .strong()
+                            .color(p.on_surface),
+                    );
+                });
+                ui.add_space(8.0);
+                let labels = ["应用主题", "按键绑定", "AutoRead"];
+                let mut idx = match new_tab {
+                    SettingsPageTab::Theme => 0,
+                    SettingsPageTab::KeyBindings => 1,
+                    SettingsPageTab::AutoRead => 2,
+                };
+                if widgets::segmented(ui, &p, &labels, &mut idx) {
+                    new_tab = match idx {
+                        1 => SettingsPageTab::KeyBindings,
+                        2 => SettingsPageTab::AutoRead,
+                        _ => SettingsPageTab::Theme,
+                    };
+                }
+            });
+        self.settings_page_tab = new_tab;
+        if back {
+            self.screen = Screen::Me;
+            return;
+        }
+
         let mut theme_changed = false;
         let mut bindings_changed = false;
         let mut auto_read_changed = false;
-
-        egui::TopBottomPanel::top("settings_tabs").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.settings_page_tab, SettingsPageTab::Theme, "应用主题");
-                ui.selectable_value(
-                    &mut self.settings_page_tab,
-                    SettingsPageTab::KeyBindings,
-                    "按键绑定",
-                );
-                ui.selectable_value(&mut self.settings_page_tab, SettingsPageTab::AutoRead, "AutoRead");
+        let tab = self.settings_page_tab;
+        let pad = 20.0;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(p.background).inner_margin(egui::Margin {
+                left: pad,
+                right: pad,
+                top: pad,
+                bottom: pad,
+            }))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| match tab {
+                    SettingsPageTab::Theme => {
+                        theme_changed = app_settings_ui::app_theme_page(ui, &mut self.app_theme);
+                    }
+                    SettingsPageTab::KeyBindings => {
+                        bindings_changed = app_settings_ui::keybinding_page(
+                            ui,
+                            ctx,
+                            &mut self.input_bindings,
+                            &mut self.recording_command,
+                        );
+                    }
+                    SettingsPageTab::AutoRead => {
+                        auto_read_changed =
+                            app_settings_ui::autoread_page(ui, &mut self.auto_read_prefs);
+                    }
+                });
             });
-        });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| match self.settings_page_tab {
-                SettingsPageTab::Theme => {
-                    theme_changed = app_settings_ui::app_theme_page(ui, &mut self.app_theme);
-                }
-                SettingsPageTab::KeyBindings => {
-                    bindings_changed = app_settings_ui::keybinding_page(
-                        ui,
-                        ctx,
-                        &mut self.input_bindings,
-                        &mut self.recording_command,
-                    );
-                }
-                SettingsPageTab::AutoRead => {
-                    auto_read_changed =
-                        app_settings_ui::autoread_page(ui, &mut self.auto_read_prefs);
-                }
-            });
-        });
 
         if theme_changed {
             let _ = self.store.save_app_theme(self.app_theme);
@@ -779,4 +948,70 @@ impl YoumengApp {
             let _ = self.store.save_auto_read(&self.auto_read_prefs);
         }
     }
+}
+
+/// 一级底部导航单项（宽 w、高 62 的图标+label 按钮）。
+fn shell_bottom_item(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    w: f32,
+    icon: &str,
+    label: &str,
+    selected: bool,
+) -> bool {
+    ui.allocate_ui(egui::vec2(w, theme::tokens::READER_BOTTOM_ITEM_HEIGHT), |ui| {
+        ui.set_width(w);
+        widgets::bottom_nav_item(ui, p, icon, label, selected).clicked()
+    })
+    .inner
+}
+
+/// 「我的」页：Section label + Card 内 ListTile（图标 + 标题 + 副标题 + 右箭头）。
+fn me_surface(ui: &mut egui::Ui, p: &theme::Palette, books_count: usize) -> MeAction {
+    let mut action = MeAction::None;
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new("个人阅读信息与应用设置")
+            .size(theme::tokens::FONT_BODY_MEDIUM)
+            .color(p.on_surface_variant),
+    );
+    ui.add_space(20.0);
+
+    widgets::section_label(ui, p, "阅读信息");
+    if widgets::list_tile(
+        ui,
+        p,
+        "📚",
+        "本地书库",
+        &format!("管理已导入的电子书（当前 {books_count} 本）"),
+        true,
+    )
+    .clicked()
+    {
+        action = MeAction::OpenShelf;
+    }
+
+    ui.add_space(20.0);
+    widgets::section_label(ui, p, "应用设置");
+    if widgets::list_tile(ui, p, "🎨", "应用主题", "浅色 / 深色 / 跟随系统", true).clicked() {
+        action = MeAction::OpenSettings(SettingsPageTab::Theme);
+    }
+    ui.add_space(12.0);
+    if widgets::list_tile(ui, p, "⌨", "按键与操作", "自定义翻页、章节与阅读控制快捷键", true)
+        .clicked()
+    {
+        action = MeAction::OpenSettings(SettingsPageTab::KeyBindings);
+    }
+    ui.add_space(12.0);
+    if widgets::list_tile(ui, p, "⏩", "自动阅读", "滚动速度与分页翻页间隔", true).clicked() {
+        action = MeAction::OpenSettings(SettingsPageTab::AutoRead);
+    }
+
+    ui.add_space(20.0);
+    ui.label(
+        egui::RichText::new("每本书的字号、间距、边距和主题可在 Reader 中通过 Aa 调整。")
+            .size(theme::tokens::FONT_BODY_SMALL)
+            .color(p.on_surface_variant),
+    );
+    action
 }

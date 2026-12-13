@@ -3,7 +3,9 @@
 
 use std::path::Path;
 
-use egui::{Color32, Context, FontData, FontDefinitions, FontFamily, FontId};
+use egui::{
+    Color32, Context, FontData, FontDefinitions, FontFamily, FontId, TextStyle, Theme,
+};
 use youmeng_core::settings::{ReaderPreferences, ThemeMode};
 
 /// `0xAARRGGBB` -> egui `Color32`。
@@ -52,14 +54,307 @@ pub fn resolve_theme(prefs: &ReaderPreferences) -> (Color32, Color32) {
     (argb_to_color32(text_u), argb_to_color32(bg_u))
 }
 
-/// 按应用主题（`app.themeMode`）设置 egui 全局主题。
+/// 按应用主题（`app.themeMode`）设置 egui 全局主题，并应用 Material 3 视觉令牌。
+///
+/// 与 Flutter `AppTheme.dark()/light()` 对齐：背景/表面/主色/描边全部使用
+/// `lib/design/tokens/app_tokens.dart` 里的 hex；圆角/控件高度/间距使用同一 token 表。
 pub fn apply_app_theme(ctx: &Context, mode: ThemeMode) {
-    let pref = match mode {
-        ThemeMode::System => egui::ThemePreference::System,
-        ThemeMode::Light => egui::ThemePreference::Light,
-        ThemeMode::Dark => egui::ThemePreference::Dark,
+    // 解析实际明暗：System 跟随系统，缺省（无系统上报）走品牌深色。
+    let dark = match mode {
+        ThemeMode::Light => false,
+        ThemeMode::Dark => true,
+        ThemeMode::System => match ctx.system_theme() {
+            Some(Theme::Light) => false,
+            Some(Theme::Dark) => true,
+            None => true,
+        },
     };
-    ctx.set_theme(pref);
+    let theme = if dark { Theme::Dark } else { Theme::Light };
+    // 让 egui 自身（弹窗/菜单/输入框）也切到同一主题。
+    ctx.set_theme(theme);
+    apply_material_style(ctx, theme);
+}
+
+/// 解析当前主题对应的设计令牌色板（供自绘控件使用）。
+pub fn current_palette(ctx: &Context) -> Palette {
+    palette(ctx.theme() == Theme::Dark)
+}
+
+/// 设计令牌：数值直接取自 Flutter `lib/design/tokens/app_tokens.dart` 与
+/// `lib/design/theme/app_theme.dart`、`lib/design/theme/app_typography.dart`。
+pub mod tokens {
+    // ---- 几何 token（app_tokens.dart）----
+    pub const RADIUS_SMALL: f32 = 10.0;
+    pub const RADIUS_MEDIUM: f32 = 14.0;
+    pub const RADIUS_LARGE: f32 = 18.0;
+    pub const CONTROL_HEIGHT: f32 = 44.0;
+    pub const ICON_SIZE: f32 = 22.0;
+    pub const MIN_TOUCH_TARGET: f32 = 44.0;
+
+    // ---- 品牌色（app_tokens.dart 十六进制原值）----
+    pub const PRIMARY: u32 = 0xFF44D9E6; // 青靛（ColorScheme.primary）
+    pub const ACCENT: u32 = 0xFFFFBD4A; // 橙黄（ColorScheme.secondary）
+    pub const SECONDARY: u32 = 0xFF2EB3FF; // 天蓝（ColorScheme.tertiary）
+    pub const TERTIARY: u32 = 0xFFAFCFEE; // 青灰
+
+    // ---- 深色中性色 ----
+    pub const BACKGROUND: u32 = 0xFF0F1A1E;
+    pub const SURFACE: u32 = 0xFF16262B;
+    pub const ON_BACKGROUND: u32 = 0xFFE6F0F3;
+    pub const ON_SURFACE: u32 = 0xFFC9DDE3;
+    pub const OUTLINE: u32 = 0xFF2E434A;
+
+    // ---- 浅色中性色 ----
+    pub const LIGHT_BACKGROUND: u32 = 0xFFF4F7F8;
+    pub const LIGHT_SURFACE: u32 = 0xFFFFFFFF;
+    pub const LIGHT_ON_BACKGROUND: u32 = 0xFF16262B;
+    pub const LIGHT_ON_SURFACE: u32 = 0xFF1C2B30;
+    pub const LIGHT_OUTLINE: u32 = 0xFFB8C9CE;
+
+    // ---- 字号阶梯（Flutter M3 2021 TextTheme；权重见 app_typography.dart）----
+    pub const FONT_HEADLINE_SMALL: f32 = 24.0;
+    pub const FONT_TITLE_LARGE: f32 = 22.0;
+    pub const FONT_TITLE_MEDIUM: f32 = 16.0;
+    pub const FONT_TITLE_SMALL: f32 = 14.0;
+    pub const FONT_BODY_LARGE: f32 = 16.0;
+    pub const FONT_BODY_MEDIUM: f32 = 14.0;
+    pub const FONT_BODY_SMALL: f32 = 12.0;
+    pub const FONT_LABEL_LARGE: f32 = 14.0;
+    pub const FONT_LABEL_MEDIUM: f32 = 12.0;
+    pub const FONT_LABEL_SMALL: f32 = 11.0;
+
+    // ---- 布局 token（app_shell_contract.dart / library_page.dart / reader_chrome.dart）----
+    pub const DESKTOP_BREAKPOINT: f32 = 720.0;
+    pub const NAV_BAR_HEIGHT: f32 = 72.0; // NavigationBarThemeData.height
+    pub const SIDEBAR_WIDTH: f32 = 224.0; // _DesktopSidebar width
+    pub const SHELF_MAX_WIDTH: f32 = 1120.0; // library_page ConstrainedBox maxWidth
+    pub const SHELF_GRID_MAX_EXTENT: f32 = 440.0;
+    pub const SHELF_GRID_MAIN_EXTENT: f32 = 140.0;
+    pub const SHELF_GRID_SPACING: f32 = 14.0;
+    pub const SHELF_PAD_L: f32 = 24.0;
+    pub const SHELF_PAD_T: f32 = 8.0;
+    pub const SHELF_PAD_R: f32 = 24.0;
+    pub const SHELF_PAD_B: f32 = 32.0;
+    pub const COVER_WIDTH: f32 = 72.0; // BookCover width
+    pub const COVER_ASPECT: f32 = 2.0 / 3.0;
+    pub const CARD_INNER_PAD: f32 = 12.0; // _buildBookCard Padding.all(12)
+    pub const COVER_DETAIL_GAP: f32 = 14.0;
+
+    // ---- Reader chrome（reader_chrome.dart）----
+    pub const READER_TOP_CHROME_HEIGHT: f32 = 78.0; // topChromeHeight 基线
+    pub const READER_INFO_REGION: f32 = 38.0; // readerInfoRegionExtent
+    pub const READER_BOTTOM_ITEM_HEIGHT: f32 = 62.0; // 底部操作项 SizedBox(height: 62)
+    pub const READER_BOTTOM_ICON: f32 = 21.0; // Icon(icon, size: 21)
+    pub const AA_CONTROL_HEIGHT: f32 = 40.0; // _aaControlHeight
+    pub const AA_CONTROL_RADIUS: f32 = 12.0; // _aaControlRadius
+    pub const AA_SECTION_GAP: f32 = 12.0; // _aaSectionGap
+}
+
+/// Material 3 语义色板。显式 token 直接取十六进制；M3 派生色（onSurfaceVariant /
+/// outlineVariant / surfaceContainer / secondaryContainer 等）由品牌 token
+/// 按固定混合比例推导，保证同源而非随手取色。
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    pub dark: bool,
+    pub primary: Color32,
+    pub on_primary: Color32,
+    pub primary_container: Color32,
+    pub on_primary_container: Color32,
+    pub secondary: Color32, // = ColorScheme.secondary（橙黄）
+    pub tertiary: Color32,  // = ColorScheme.tertiary（天蓝）
+    pub background: Color32,
+    pub surface: Color32,
+    pub surface_container: Color32,
+    pub surface_container_high: Color32,
+    pub on_surface: Color32,
+    pub on_surface_variant: Color32,
+    pub outline: Color32,
+    pub outline_variant: Color32,
+    pub secondary_container: Color32,
+    pub on_secondary_container: Color32,
+    pub error: Color32,
+}
+
+/// 两色线性混合（gamma 空间，按 t∈[0,1]）。用于推导 M3 surface/outline 系列。
+fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()))
+}
+
+/// 公开的两色混合（供 widgets 自绘控件复用同一套派生逻辑）。
+pub fn blend_public(a: Color32, b: Color32, t: f32) -> Color32 {
+    blend(a, b, t)
+}
+
+/// 构造明/暗两套 Material 3 色板。
+pub fn palette(dark: bool) -> Palette {
+    let primary = argb_to_color32(tokens::PRIMARY);
+    let secondary = argb_to_color32(tokens::ACCENT);
+    let tertiary = argb_to_color32(tokens::SECONDARY);
+    if dark {
+        let background = argb_to_color32(tokens::BACKGROUND);
+        let surface = argb_to_color32(tokens::SURFACE);
+        let on_surface = argb_to_color32(tokens::ON_SURFACE);
+        let outline = argb_to_color32(tokens::OUTLINE);
+        Palette {
+            dark: true,
+            primary,
+            on_primary: Color32::from_rgb(0x06, 0x2c, 0x30),
+            primary_container: blend(primary, background, 0.72),
+            on_primary_container: blend(primary, Color32::WHITE, 0.35),
+            secondary,
+            tertiary,
+            background,
+            surface,
+            // M3 surfaceContainer：surface 向 onSurface 提亮 6% / 11%
+            surface_container: blend(surface, on_surface, 0.06),
+            surface_container_high: blend(surface, on_surface, 0.11),
+            on_surface,
+            // onSurfaceVariant：onSurface 向背景收敛 42%
+            on_surface_variant: blend(on_surface, background, 0.42),
+            outline,
+            outline_variant: blend(outline, surface, 0.35),
+            // secondaryContainer：橙黄向背景压暗（深琥珀）
+            secondary_container: blend(secondary, background, 0.72),
+            on_secondary_container: blend(secondary, Color32::WHITE, 0.45),
+            error: Color32::from_rgb(0xff, 0xb4, 0xab), // M3 dark error
+        }
+    } else {
+        let background = argb_to_color32(tokens::LIGHT_BACKGROUND);
+        let surface = argb_to_color32(tokens::LIGHT_SURFACE);
+        let on_surface = argb_to_color32(tokens::LIGHT_ON_SURFACE);
+        let outline = argb_to_color32(tokens::LIGHT_OUTLINE);
+        Palette {
+            dark: false,
+            primary,
+            on_primary: Color32::from_rgb(0x06, 0x2c, 0x30),
+            primary_container: blend(primary, Color32::WHITE, 0.70),
+            on_primary_container: blend(primary, Color32::BLACK, 0.55),
+            secondary,
+            tertiary,
+            background,
+            surface,
+            surface_container: blend(surface, on_surface, 0.04),
+            surface_container_high: blend(surface, on_surface, 0.08),
+            on_surface,
+            on_surface_variant: blend(on_surface, background, 0.40),
+            outline,
+            outline_variant: blend(outline, surface, 0.40),
+            secondary_container: blend(secondary, Color32::WHITE, 0.72),
+            on_secondary_container: blend(secondary, Color32::BLACK, 0.55),
+            error: Color32::from_rgb(0xba, 0x1a, 0x1a), // M3 light error
+        }
+    }
+}
+
+/// 把 Material 3 令牌写进 egui 的 `Visuals` + `Style`（圆角/间距/字号/控件高度）。
+pub fn apply_material_style(ctx: &Context, theme: Theme) {
+    let dark = theme == Theme::Dark;
+    let p = palette(dark);
+    let radius_small = egui::Rounding::same(tokens::RADIUS_SMALL);
+    let radius_medium = egui::Rounding::same(tokens::RADIUS_MEDIUM);
+
+    let mut v = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    v.dark_mode = dark;
+    v.override_text_color = Some(p.on_surface);
+    v.panel_fill = p.background;
+    v.window_fill = p.surface;
+    v.faint_bg_color = p.surface_container;
+    v.extreme_bg_color = if dark {
+        blend(p.surface, Color32::BLACK, 0.25)
+    } else {
+        blend(p.surface, Color32::BLACK, 0.04)
+    };
+    v.code_bg_color = p.surface_container_high;
+    v.window_stroke = egui::Stroke::new(1.0_f32, p.outline_variant);
+    v.window_rounding = radius_medium;
+    v.menu_rounding = radius_small;
+    v.window_shadow = egui::epaint::Shadow {
+        offset: egui::vec2(0.0, 2.0),
+        blur: 6.0,
+        spread: 0.0,
+        color: Color32::from_rgba_unmultiplied(0, 0, 0, 60),
+    };
+    v.popup_shadow = v.window_shadow;
+    v.selection.bg_fill = p.primary.gamma_multiply(0.35);
+    v.selection.stroke = egui::Stroke::new(1.0_f32, p.primary);
+    v.hyperlink_color = p.primary;
+    v.error_fg_color = p.error;
+    v.warn_fg_color = p.secondary;
+
+    // 控件视觉：卡片/按钮统一圆角，描边用 outlineVariant。
+    let widgets = &mut v.widgets;
+    widgets.noninteractive.bg_fill = p.surface;
+    widgets.noninteractive.weak_bg_fill = p.surface;
+    widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.outline_variant);
+    widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, p.on_surface);
+    widgets.noninteractive.rounding = radius_medium;
+
+    widgets.inactive.bg_fill = p.surface_container;
+    widgets.inactive.weak_bg_fill = p.surface_container;
+    widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.outline_variant);
+    widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, p.on_surface);
+    widgets.inactive.rounding = radius_small;
+
+    widgets.hovered.bg_fill = p.surface_container_high;
+    widgets.hovered.weak_bg_fill = p.surface_container_high;
+    widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, p.outline);
+    widgets.hovered.fg_stroke = egui::Stroke::new(1.5_f32, p.on_surface);
+    widgets.hovered.rounding = radius_small;
+
+    widgets.active.bg_fill = p.primary_container;
+    widgets.active.weak_bg_fill = p.primary_container;
+    widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, p.primary);
+    widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, p.on_surface);
+    widgets.active.rounding = radius_small;
+
+    widgets.open.bg_fill = p.surface_container_high;
+    widgets.open.weak_bg_fill = p.surface_container_high;
+    widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, p.outline);
+    widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, p.on_surface);
+    widgets.open.rounding = radius_small;
+
+    ctx.set_visuals_of(theme, v);
+
+    // 间距 + 字号阶梯（对齐 Flutter M3 TextTheme 与 AppTokens.controlHeight）。
+    ctx.style_mut_of(theme, |style| {
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 8.0);
+        style.spacing.interact_size = egui::vec2(tokens::CONTROL_HEIGHT, tokens::CONTROL_HEIGHT);
+        style.spacing.slider_width = 140.0;
+        style.spacing.icon_width = 18.0;
+        style.spacing.icon_width_inner = 10.0;
+        style.spacing.icon_spacing = 8.0;
+
+        let prop = FontFamily::Proportional;
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            TextStyle::Heading,
+            FontId::new(tokens::FONT_HEADLINE_SMALL, prop.clone()),
+        );
+        map.insert(
+            TextStyle::Body,
+            FontId::new(tokens::FONT_BODY_MEDIUM, prop.clone()),
+        );
+        map.insert(
+            TextStyle::Button,
+            FontId::new(tokens::FONT_LABEL_LARGE, prop.clone()),
+        );
+        map.insert(
+            TextStyle::Small,
+            FontId::new(tokens::FONT_BODY_SMALL, prop.clone()),
+        );
+        map.insert(
+            TextStyle::Monospace,
+            FontId::new(tokens::FONT_BODY_SMALL, FontFamily::Monospace),
+        );
+        style.text_styles = map;
+    });
 }
 
 /// 内置 CJK 字体：Noto Sans CJK SC 子集（GB2312 常用字，SIL OFL 1.1）。
