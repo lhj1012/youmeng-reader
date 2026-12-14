@@ -27,7 +27,8 @@ fn persist(store: &Store, sess: &ReaderSession) {
     let _ = store.update_progress(sess.book_id, sess.current_locator(), sess.progress_percent());
 }
 
-/// 底部 chrome 单项：固定宽度 + 高 62 的图标+label 按钮，返回是否点击。
+/// 底部 chrome 单项：直接 `allocate_exact_size` + painter 画图标与文字。
+/// **不嵌套 `allocate_ui` / `child_ui`**（嵌套会导致点击落空）。返回是否被点击。
 fn bottom_chrome_item(
     ui: &mut egui::Ui,
     p: &theme::Palette,
@@ -36,11 +37,64 @@ fn bottom_chrome_item(
     label: &str,
     selected: bool,
 ) -> bool {
-    ui.allocate_ui(egui::vec2(w, tokens::READER_BOTTOM_ITEM_HEIGHT), |ui| {
-        ui.set_width(w);
-        widgets::bottom_nav_item(ui, p, icon, label, selected).clicked()
-    })
-    .inner
+    let h = tokens::READER_BOTTOM_ITEM_HEIGHT;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+    let fg = if selected {
+        p.primary
+    } else {
+        p.on_surface_variant
+    };
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            egui::Rounding::same(12.0),
+            p.primary.gamma_multiply(0.08),
+        );
+    }
+    ui.painter().text(
+        egui::pos2(rect.center().x, rect.top() + h * 0.36),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        egui::FontId::proportional(tokens::READER_BOTTOM_ICON),
+        fg,
+    );
+    ui.painter().text(
+        egui::pos2(rect.center().x, rect.top() + h * 0.76),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(tokens::FONT_LABEL_SMALL),
+        fg,
+    );
+    resp.clicked()
+}
+
+/// 自动阅读进行中 chrome 的自动隐藏时长（对齐 xaocen `readerAutomationHideAfter = 2500ms`）。
+pub const AUTO_HIDE_AFTER: Duration = Duration::from_millis(2500);
+
+/// chrome 是否应因超时自动隐藏：**仅自动阅读推进中**才计时；正常阅读永不自动隐藏。
+pub fn should_auto_hide(auto_running: bool, show_controls: bool, elapsed: Duration) -> bool {
+    auto_running && show_controls && elapsed >= AUTO_HIDE_AFTER
+}
+
+/// 「第 N 章 标题」（无目录时回退页码）。
+fn chapter_line(sess: &ReaderSession) -> String {
+    if sess.toc.is_empty() {
+        return format!(
+            "第 {}/{} 页",
+            sess.page_index + 1,
+            sess.page_count().max(1)
+        );
+    }
+    let loc = sess.current_locator();
+    let mut idx = 0usize;
+    for (i, e) in sess.toc.iter().enumerate() {
+        if e.start_char_offset <= loc {
+            idx = i;
+        } else {
+            break;
+        }
+    }
+    format!("第 {} 章 {}", idx + 1, sess.toc[idx].title)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -58,19 +112,19 @@ pub fn show(
     let mut action = ReaderAction::None;
     let view_mode_before = sess.view_mode;
 
-    // 交互检测：任意点击 / 按压 / 滚动 / 按键都视为「有操作」。
-    // 控制条显示时据此重置自动隐藏计时（翻页、缩放、开目录、书签、设置等都会命中）。
-    let now = Instant::now();
-    let user_active = ctx.input(|i| {
-        i.pointer.any_click()
-            || i.pointer.any_pressed()
-            || i.raw_scroll_delta.length() > 0.01
-            || i.events
-                .iter()
-                .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
+    // 事件驱动重绘：指针移动 / 按键时请求重绘（软件渲染下 hover 不滞后）；
+    // 不做无条件每帧重绘。
+    let input_active = ctx.input(|i| {
+        i.pointer.delta() != egui::Vec2::ZERO
+            || i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key { pressed: true, .. } | egui::Event::PointerMoved { .. }
+                )
+            })
     });
-    if user_active && sess.show_controls {
-        sess.last_interaction = now;
+    if input_active {
+        ctx.request_repaint();
     }
 
     // PDF：Ctrl + 滚轮调整缩放倍率（影响渲染分辨率）。
@@ -99,120 +153,229 @@ pub fn show(
         }
     }
 
-    // 顶部 chrome（可被 ToggleReaderControls 隐藏）：返回 + 书名 + 章节/进度。
-    if sess.show_controls {
-        let p = theme::current_palette(ctx);
-        egui::TopBottomPanel::top("reader_top_chrome")
-            .frame(
-                egui::Frame::none()
-                    .fill(p.surface)
-                    .inner_margin(egui::Margin {
-                        left: 8.0,
-                        right: 8.0,
-                        top: 6.0,
-                        bottom: 6.0,
-                    }),
-            )
-            .show(ctx, |ui| {
-                let p = theme::current_palette(ui.ctx());
-                ui.set_min_height(tokens::READER_TOP_CHROME_HEIGHT - 12.0);
-                ui.horizontal(|ui| {
-                    if widgets::chrome_icon_button(ui, &p, "←", false).clicked() {
-                        action = ReaderAction::Back;
-                    }
-                    ui.add_space(8.0);
-                    ui.vertical(|ui| {
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(&sess.title)
-                                .size(tokens::FONT_TITLE_MEDIUM)
-                                .strong()
-                                .color(p.on_surface),
+    let chrome_visible = sess.show_controls;
+    let p = theme::current_palette(ctx);
+    let is_desktop = ctx.screen_rect().width() >= tokens::DESKTOP_BREAKPOINT;
+
+    // ---- 顶栏（对齐 xaocen：surface + 78 高 + inset；隐藏时保留高度，正文不重排）----
+    egui::TopBottomPanel::top("reader_top_chrome")
+        .frame(
+            egui::Frame::none()
+                .fill(if chrome_visible {
+                    p.surface
+                } else {
+                    egui::Color32::TRANSPARENT
+                })
+                .inner_margin(egui::Margin {
+                    left: 8.0,
+                    right: 8.0,
+                    top: 6.0,
+                    bottom: 6.0,
+                }),
+        )
+        .show(ctx, |ui| {
+            ui.set_min_height(tokens::READER_TOP_CHROME_HEIGHT - 12.0);
+            if !chrome_visible {
+                return;
+            }
+            let p = theme::current_palette(ui.ctx());
+            ui.horizontal(|ui| {
+                if widgets::chrome_icon_button(ui, &p, "←", false)
+                    .on_hover_text("返回书架")
+                    .clicked()
+                {
+                    action = ReaderAction::Back;
+                }
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&sess.title)
+                                    .size(tokens::FONT_TITLE_SMALL)
+                                    .strong()
+                                    .color(p.on_surface),
+                            )
+                            .truncate(),
                         );
-                        let sub = match current_chapter_title(sess) {
-                            Some(t) => format!("{} · {}", t, chapter_progress_text(sess)),
-                            None => format!(
-                                "第 {}/{} 页 · {:.1}%",
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(sess.view_mode.label())
+                                .size(tokens::FONT_LABEL_SMALL)
+                                .color(p.primary),
+                        );
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(chapter_line(sess))
+                                .size(tokens::FONT_BODY_SMALL)
+                                .color(p.on_surface_variant),
+                        )
+                        .truncate(),
+                    );
+                    ui.horizontal(|ui| {
+                        let left = if sess.toc.is_empty() {
+                            format!(
+                                "本章 {}/{} 页",
                                 sess.page_index + 1,
-                                sess.page_count().max(1),
-                                sess.progress_percent()
-                            ),
+                                sess.page_count().max(1)
+                            )
+                        } else {
+                            chapter_progress_text(sess)
                         };
                         ui.label(
-                            egui::RichText::new(sub)
-                                .size(tokens::FONT_BODY_SMALL)
+                            egui::RichText::new(left)
+                                .size(tokens::FONT_LABEL_SMALL)
                                 .color(p.on_surface_variant),
                         );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(format!("{:.1}%", sess.progress_percent()))
-                                .size(tokens::FONT_BODY_SMALL)
-                                .color(p.on_surface_variant),
-                        );
-                        if sess.format.is_pdf() {
-                            if widgets::chrome_icon_button(ui, &p, "＋", false).clicked() {
-                                sess.pdf_zoom = (sess.pdf_zoom + 0.1).clamp(0.5, 3.0);
-                            }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "{}%",
-                                    (sess.pdf_zoom * 100.0).round() as i32
+                                    "全书 {:.1}%",
+                                    sess.progress_percent()
                                 ))
-                                .size(tokens::FONT_BODY_SMALL)
+                                .size(tokens::FONT_LABEL_SMALL)
                                 .color(p.on_surface_variant),
                             );
-                            if widgets::chrome_icon_button(ui, &p, "－", false).clicked() {
-                                sess.pdf_zoom = (sess.pdf_zoom - 0.1).clamp(0.5, 3.0);
-                            }
-                        }
+                        });
                     });
                 });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // 模式指示图标：**不可点**（仅指示自动阅读驱动方式）。
+                    let icon = if sess.view_mode == ReaderViewMode::Paged {
+                        "📖"
+                    } else {
+                        "📜"
+                    };
+                    ui.label(
+                        egui::RichText::new(icon)
+                            .size(tokens::ICON_SIZE)
+                            .color(p.on_surface_variant),
+                    );
+                    if sess.format.is_pdf() {
+                        if widgets::chrome_icon_button(ui, &p, "＋", false).clicked() {
+                            sess.pdf_zoom = (sess.pdf_zoom + 0.1).clamp(0.5, 3.0);
+                        }
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}%",
+                                (sess.pdf_zoom * 100.0).round() as i32
+                            ))
+                            .size(tokens::FONT_BODY_SMALL)
+                            .color(p.on_surface_variant),
+                        );
+                        if widgets::chrome_icon_button(ui, &p, "－", false).clicked() {
+                            sess.pdf_zoom = (sess.pdf_zoom - 0.1).clamp(0.5, 3.0);
+                        }
+                    }
+                });
             });
-    }
+        });
 
-    // 底部 chrome：目录 / 自动 / Aa / 书签 / 更多（图标 + label，高约 62）。
-    if sess.show_controls {
-        let p = theme::current_palette(ctx);
-        egui::TopBottomPanel::bottom("reader_bottom_chrome")
-            .frame(
-                egui::Frame::none()
-                    .fill(p.surface)
-                    .inner_margin(egui::Margin {
-                        left: 8.0,
-                        right: 8.0,
-                        top: 4.0,
-                        bottom: 4.0,
-                    }),
+    // ---- 底栏（Material surface + elevation4 + 圆角 + maxWidth + SafeArea）----
+    let radius = if is_desktop {
+        tokens::RADIUS_LARGE
+    } else {
+        tokens::RADIUS_MEDIUM
+    };
+    egui::TopBottomPanel::bottom("reader_bottom_chrome")
+        .frame(egui::Frame::none().inner_margin(egui::Margin {
+            left: 12.0,
+            right: 12.0,
+            top: 0.0,
+            bottom: 10.0,
+        }))
+        .show(ctx, |ui| {
+            let full = ui.available_rect_before_wrap();
+            let max_w = full.width().min(720.0);
+            let x0 = full.center().x - max_w * 0.5;
+            let bar_h = tokens::READER_BOTTOM_ITEM_HEIGHT;
+            let bar_rect = egui::Rect::from_min_max(
+                egui::pos2(x0, full.top()),
+                egui::pos2(x0 + max_w, full.top() + bar_h),
+            );
+            // 无论是否显示都占位，避免 chrome 显隐导致正文重排。
+            ui.set_min_height(bar_h);
+            if !chrome_visible {
+                return;
+            }
+            let p = theme::current_palette(ui.ctx());
+            // elevation 4 近似投影。
+            ui.painter().rect_filled(
+                bar_rect.translate(egui::vec2(0.0, 2.0)),
+                egui::Rounding::same(radius),
+                egui::Color32::from_rgba_unmultiplied(0, 0, 0, 46),
+            );
+            ui.painter()
+                .rect_filled(bar_rect, egui::Rounding::same(radius), p.surface);
+
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.horizontal(|ui| {
+                ui.add_space((x0 - full.left()).max(0.0));
+                let item_w = max_w / 5.0;
+                if bottom_chrome_item(ui, &p, item_w, "☰", "目录", sess.show_toc) {
+                    sess.show_toc = !sess.show_toc;
+                }
+                let auto_sel = auto_read.active;
+                if bottom_chrome_item(
+                    ui,
+                    &p,
+                    item_w,
+                    if auto_sel { "⏸" } else { "✨" },
+                    "自动",
+                    auto_sel,
+                ) {
+                    auto_read.toggle();
+                }
+                if bottom_chrome_item(ui, &p, item_w, "Aa", "Aa", sess.show_settings) {
+                    sess.show_settings = !sess.show_settings;
+                }
+                if bottom_chrome_item(ui, &p, item_w, "🔖", "书签", sess.show_bookmarks) {
+                    sess.show_bookmarks = !sess.show_bookmarks;
+                }
+                if bottom_chrome_item(ui, &p, item_w, "⋯", "更多", sess.show_search) {
+                    sess.show_search = !sess.show_search;
+                }
+            });
+        });
+
+    // ---- 自动阅读独立控制条（暂停 / 继续 / 停止），不受 chrome 显隐影响 ----
+    if auto_read.active {
+        let bar_w = 240.0f32;
+        let bar_h = 44.0f32;
+        egui::Area::new(egui::Id::new("reader_autoread_bar"))
+            .anchor(
+                egui::Align2::CENTER_BOTTOM,
+                egui::vec2(0.0, -(tokens::READER_BOTTOM_ITEM_HEIGHT + 34.0)),
             )
             .show(ctx, |ui| {
                 let p = theme::current_palette(ui.ctx());
-                ui.horizontal(|ui| {
-                    let avail = ui.available_width();
-                    let item_w = ((avail - 4.0 * 4.0) / 5.0).max(56.0);
-                    if bottom_chrome_item(ui, &p, item_w, "☰", "目录", sess.show_toc) {
-                        sess.show_toc = !sess.show_toc;
-                    }
-                    let auto_sel = auto_read.active;
-                    if bottom_chrome_item(
-                        ui,
-                        &p,
-                        item_w,
-                        if auto_sel { "⏸" } else { "▶" },
-                        "自动",
-                        auto_sel,
-                    ) {
-                        auto_read.toggle();
-                    }
-                    if bottom_chrome_item(ui, &p, item_w, "Aa", "Aa", sess.show_settings) {
-                        sess.show_settings = !sess.show_settings;
-                    }
-                    if bottom_chrome_item(ui, &p, item_w, "🔖", "书签", sess.show_bookmarks) {
-                        sess.show_bookmarks = !sess.show_bookmarks;
-                    }
-                    if bottom_chrome_item(ui, &p, item_w, "⋯", "更多", sess.show_search) {
-                        sess.show_search = !sess.show_search;
-                    }
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(bar_w, bar_h), egui::Sense::hover());
+                ui.painter().rect_filled(
+                    rect.translate(egui::vec2(0.0, 2.0)),
+                    egui::Rounding::same(22.0),
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 46),
+                );
+                ui.painter().rect_filled(
+                    rect,
+                    egui::Rounding::same(22.0),
+                    p.surface_container_high,
+                );
+                ui.allocate_ui_at_rect(rect, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        if auto_read.paused {
+                            if widgets::outlined_button(ui, &p, "继续").clicked() {
+                                auto_read.resume();
+                            }
+                        } else if widgets::outlined_button(ui, &p, "暂停").clicked() {
+                            auto_read.pause();
+                        }
+                        ui.add_space(8.0);
+                        if widgets::filled_button(ui, &p, "停止").clicked() {
+                            auto_read.stop();
+                        }
+                    });
                 });
             });
     }
@@ -260,20 +423,29 @@ pub fn show(
     // 键盘 + 可绑定按键命令分发。
     dispatch_keys(ctx, store, sess, bindings, auto_read);
 
-    // 自动阅读推进（每帧驱动 + 请求重绘以保持动画/计时）。
-    if auto_read.active {
+    // 自动阅读推进（每帧驱动 + 请求重绘以保持动画 / 计时）。
+    // 阅读模式只决定自动阅读的驱动方式：连续滚动 vs 定时翻页。
+    if auto_read.running() {
         match sess.view_mode {
             ReaderViewMode::Paged => {
                 if auto_read.tick_paged(auto_read_prefs) {
-                    sess.next_page();
+                    if sess.format.is_pdf() {
+                        sess.next_page();
+                    } else {
+                        sess.page_jump_scroll(true);
+                    }
                     persist(store, sess);
                 }
             }
             ReaderViewMode::Scroll => {
                 let d = auto_read.tick_scroll(auto_read_prefs);
-                sess.scroll_offset += d;
+                if d > 0.0 {
+                    sess.pending_scroll = Some(sess.scroll_offset + d);
+                }
             }
         }
+    }
+    if auto_read.active {
         ctx.request_repaint();
     }
 
@@ -286,7 +458,16 @@ pub fn show(
     egui::CentralPanel::default()
         .frame(egui::Frame::none().fill(bg_fill))
         .show(ctx, |ui| {
-            let full_w = ui.available_width();
+            // 点按正文切换 chrome 显隐：交互区**注册在 ScrollArea 之前（底层）**，
+            // ScrollArea 内容只 Sense::drag，不会吞掉纯点击；弃用全局 any_click。
+            let body_rect = ui.max_rect();
+            let body_resp = ui.interact(
+                body_rect,
+                egui::Id::new("reader_body_toggle"),
+                egui::Sense::click(),
+            );
+
+            let _full_w = ui.available_width();
 
             // 顶部信息栏。
             if prefs.show_top_info_bar {
@@ -307,13 +488,13 @@ pub fn show(
             if sess.format.is_pdf() {
                 // PDF：整页光栅化显示（不走文本重排）。
                 render_pdf(ctx, ui, sess, prefs);
-            } else if sess.view_mode == ReaderViewMode::Paged {
+            } else {
+                // 正文恒可滚动；仍按面板尺寸测量分页，产出页边界供翻页键使用。
+                let restore = sess.take_pending_restore();
                 let avail = ui.available_size();
                 let text_h = (avail.y - bar_h(prefs) - 40.0).max(120.0);
                 sess.ensure_measured(ctx, prefs, avail.x, text_h);
-                render_paged(ui, prefs, sess, fg, full_w);
-            } else {
-                render_scroll(ctx, ui, prefs, sess, fg);
+                render_scroll(ctx, ui, prefs, sess, fg, restore);
             }
 
             // 底部信息栏。
@@ -321,35 +502,41 @@ pub fn show(
                 render_info_bar(ui, prefs, sess, false, fg, minimal_info);
             }
 
-            // 点按正文区域切换 chrome 显隐：press+release 在正文内且未拖动才算点击。
-            // 用原始指针事件判断，不注册覆盖式交互控件，避免与滚动 / 翻页 / 选择冲突。
-            let body_rect = ui.max_rect();
-            let tapped = ui.input(|i| {
-                i.pointer.any_click()
-                    && i.pointer
-                        .interact_pos()
-                        .map(|pos| body_rect.contains(pos))
-                        .unwrap_or(false)
-            });
-            if tapped {
+            if body_resp.clicked() {
                 sess.show_controls = !sess.show_controls;
-                if sess.show_controls {
-                    sess.last_interaction = Instant::now();
-                }
+                sess.auto_hidden = false;
+                sess.last_interaction = Instant::now();
                 ctx.request_repaint();
             }
         });
 
-    // 控制条自动隐藏：显示后 4 秒无操作即隐藏。用 request_repaint_after 精确唤醒，
-    // 不做持续重绘（仅在有计时需求时才申请一次未来重绘）。
-    if sess.show_controls {
-        const HIDE_AFTER: Duration = Duration::from_secs(4);
+    // chrome 自动隐藏：**仅自动阅读推进中** 2.5 秒后隐藏；停止 / 暂停立即恢复显示。
+    let auto_running = auto_read.running();
+    if auto_running {
+        if !sess.prev_auto_active {
+            sess.last_interaction = Instant::now();
+        }
         let elapsed = Instant::now().saturating_duration_since(sess.last_interaction);
-        if elapsed >= HIDE_AFTER {
+        if should_auto_hide(true, sess.show_controls, elapsed) {
             sess.show_controls = false;
+            sess.auto_hidden = true;
             ctx.request_repaint();
-        } else {
-            ctx.request_repaint_after(HIDE_AFTER - elapsed);
+        } else if sess.show_controls {
+            ctx.request_repaint_after(AUTO_HIDE_AFTER.saturating_sub(elapsed));
+        }
+    } else if sess.auto_hidden {
+        sess.auto_hidden = false;
+        sess.show_controls = true;
+        ctx.request_repaint();
+    }
+    sess.prev_auto_active = auto_running;
+
+    // 滚动模式也持久化进度（last_persist 节流，避免每帧写库）。
+    if !sess.format.is_pdf() {
+        let now2 = Instant::now();
+        if now2.saturating_duration_since(sess.last_persist) >= Duration::from_secs(2) {
+            sess.last_persist = now2;
+            persist(store, sess);
         }
     }
 
@@ -358,8 +545,6 @@ pub fn show(
         action = ReaderAction::ViewModeChanged;
     }
 
-    // 排版变化由 ensure_measured 的 LayoutSig 自动触发重排并保持 offset；
-    // prefs 变化由外层逐本持久化（见 mod.rs）。此处只需保证面板改动即时生效。
     action
 }
 
@@ -368,7 +553,8 @@ fn default_fonts_root() -> std::path::PathBuf {
     youmeng_core::paths::resolve_data_root()
 }
 
-/// 分页模式正文渲染：按页元素序列顺序绘制「文本行 → 图片块 → 文本行」。
+#[allow(dead_code)]
+/// 分页模式正文渲染（stage10 起正文恒可滚动，此函数保留备用）。
 /// 只解码 / 缓存当前页出现的图片（切页驱逐旧纹理）。
 fn render_paged(
     ui: &mut egui::Ui,
@@ -505,6 +691,7 @@ fn render_scroll(
     prefs: &ReaderPreferences,
     sess: &mut ReaderSession,
     fg: egui::Color32,
+    restore: Option<usize>,
 ) {
     let pad_x = prefs.padding_left.max(0.0);
     let pad_y = prefs.padding_top.max(0.0);
@@ -515,15 +702,25 @@ fn render_scroll(
     let fmt = cfg.text_format(fg);
 
     sess.ensure_scroll_layout(ctx, prefs, full_w);
+    // offset ↔ 元素坐标换算用的顶部内边距。
+    sess.scroll_pad_top = pad_y;
+    // 打开时的待恢复进度 → 一次性滚动目标。
+    if let Some(loc) = restore {
+        sess.restore_locator(loc);
+    }
 
     let elements = std::mem::take(&mut sess.scroll_elements);
     let offset = sess.scroll_offset;
     let preload = 400.0f32;
 
-    let out = egui::ScrollArea::vertical()
-        .id_salt("reader_scroll")
-        .vertical_scroll_offset(offset)
-        .show(ui, |ui| {
+    // 只有存在一次性目标（翻页 / 跳转 / 自动阅读注入 / 恢复进度）时才注入 offset；
+    // 否则保持 ScrollArea 自身状态，滚轮 / 拖动 / 滚动条不会被覆盖。
+    let pending = sess.pending_scroll.take();
+    let mut area = egui::ScrollArea::vertical().id_salt("reader_scroll");
+    if let Some(y) = pending {
+        area = area.vertical_scroll_offset(y);
+    }
+    let out = area.show(ui, |ui| {
             egui::Frame::none()
                 .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                 .show(ui, |ui| {
@@ -909,11 +1106,37 @@ fn dispatch_keys(
         }
         match cmd {
             ReaderCommand::PreviousPage => {
-                sess.prev_page();
+                if sess.format.is_pdf() {
+                    sess.prev_page();
+                } else {
+                    sess.page_jump_scroll(false);
+                }
                 persist(store, sess);
             }
             ReaderCommand::NextPage => {
-                sess.next_page();
+                if sess.format.is_pdf() {
+                    sess.next_page();
+                } else {
+                    sess.page_jump_scroll(true);
+                }
+                persist(store, sess);
+            }
+            ReaderCommand::PreviousChapter if name == "PageUp" => {
+                // stage10：PageUp 默认绑定改为「跳到上一页边界」（与 xaocen 一致）；
+                // 改绑到其它键即恢复上一章。
+                if sess.format.is_pdf() {
+                    sess.prev_page();
+                } else {
+                    sess.page_jump_scroll(false);
+                }
+                persist(store, sess);
+            }
+            ReaderCommand::NextChapter if name == "PageDown" => {
+                if sess.format.is_pdf() {
+                    sess.next_page();
+                } else {
+                    sess.page_jump_scroll(true);
+                }
                 persist(store, sess);
             }
             ReaderCommand::PreviousChapter => {
@@ -1062,5 +1285,52 @@ fn search_section(ui: &mut egui::Ui, store: &Store, sess: &mut ReaderSession) {
     if let Some(loc) = jump {
         sess.goto_locator(loc);
         persist(store, sess);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 自动阅读隐藏计时**仅在自动阅读推进中**生效；正常阅读永不自动隐藏。
+    #[test]
+    fn auto_hide_only_while_auto_read_running() {
+        let long = Duration::from_secs(600);
+        assert!(!should_auto_hide(false, true, long), "正常阅读不应自动隐藏");
+        assert!(!should_auto_hide(false, false, long));
+        assert!(!should_auto_hide(true, false, long), "已隐藏时无需再判定");
+        assert!(!should_auto_hide(true, true, AUTO_HIDE_AFTER - Duration::from_millis(1)));
+        assert!(should_auto_hide(true, true, AUTO_HIDE_AFTER));
+        assert!(should_auto_hide(true, true, long));
+        assert_eq!(AUTO_HIDE_AFTER, Duration::from_millis(2500));
+    }
+
+    /// 翻页必须算出正确的目标 offset（相邻页边界）。
+    #[test]
+    fn page_jump_computes_target_offset() {
+        use crate::ui::paging::PageElement;
+        let mut sess = ReaderSession::new(1, "t".to_string(), String::new(), 0);
+        sess.scroll_pad_top = 10.0;
+        // 三行文本：高度各 20 / 30 / 40。
+        sess.scroll_elements = vec![
+            PageElement::TextRow { start: 0, end: 10, height: 20.0 },
+            PageElement::TextRow { start: 10, end: 20, height: 30.0 },
+            PageElement::TextRow { start: 20, end: 30, height: 40.0 },
+        ];
+        // 两页：页边界 0 与 10。
+        sess.pages = vec![(0, 10), (10, 30)];
+        sess.scroll_offset = 0.0;
+        assert!(sess.page_jump_scroll(true));
+        assert_eq!(sess.page_index, 1);
+        // 第 2 页起点 locator=10 → 该行顶边 = pad_top + 20 = 30。
+        assert_eq!(sess.pending_scroll, Some(30.0));
+        // 真实运行时渲染帧末会把 ScrollArea 的实际 offset 回写 scroll_offset。
+        sess.scroll_offset = 30.0;
+        assert!(sess.page_jump_scroll(false));
+        assert_eq!(sess.page_index, 0);
+        assert_eq!(sess.pending_scroll, Some(10.0));
+        sess.scroll_offset = 10.0;
+        // 首页再往前翻不动。
+        assert!(!sess.page_jump_scroll(false));
     }
 }

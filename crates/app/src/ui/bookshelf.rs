@@ -4,9 +4,10 @@
 use std::path::Path;
 
 use egui::{pos2, vec2, Align, Align2, FontId, Layout, Rect, Sense, Stroke, Ui};
-use youmeng_core::book::{Book, BookFormat, BookImage};
+use youmeng_core::book::{Book, BookFormat};
 use youmeng_core::store::Store;
 
+use super::import_job::{ImportJob, ImportPayload, ImportStage};
 use super::theme::{self, tokens, Palette};
 use super::widgets;
 
@@ -20,9 +21,23 @@ pub fn show(
     books: &mut Vec<Book>,
     toast: &mut Option<String>,
     data_root: &Path,
+    job: &mut ImportJob,
 ) -> Option<i64> {
     let p = theme::current_palette(ui.ctx());
     let mut open_id = None;
+
+    // 拉取工作线程消息；完成 / 失败 / 取消都在这里收口（入库在 UI 线程）。
+    job.poll();
+    if let Some(payload) = job.take_finished() {
+        finish_import(store, books, toast, payload);
+    }
+    if let Some(err) = job.error.take() {
+        *toast = Some(err);
+    }
+    if job.cancelled {
+        job.cancelled = false;
+        *toast = Some("已取消导入".to_string());
+    }
 
     // 顶部：标题 + 导入操作（Material 按钮）。
     ui.add_space(4.0);
@@ -34,9 +49,14 @@ pub fn show(
                 .color(p.on_surface),
         );
         ui.add_space(12.0);
-        // 单按钮导入：按扩展名自动分流到 TXT / EPUB / PDF。
-        if widgets::filled_button(ui, &p, "导入书籍").clicked() {
-            import_book(store, books, toast, data_root);
+        // 单按钮导入：按扩展名自动分流到 TXT / EPUB / PDF；导入期间禁用。
+        let clicked = ui
+            .add_enabled_ui(!job.running, |ui| {
+                widgets::filled_button(ui, &p, "导入书籍").clicked()
+            })
+            .inner;
+        if clicked {
+            start_import(job, toast, data_root);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
@@ -49,6 +69,11 @@ pub fn show(
     ui.add_space(8.0);
     widgets::divider(ui, &p);
     ui.add_space(8.0);
+
+    if job.running {
+        import_progress_panel(ui, &p, job);
+        ui.ctx().request_repaint();
+    }
 
     if books.is_empty() {
         ui.add_space(48.0);
@@ -246,9 +271,8 @@ fn stable_hash(value: &str) -> usize {
     hash as usize
 }
 
-/// 「导入书籍」统一入口：只弹一次文件选择（txt/epub/pdf 过滤），按扩展名分流到
-/// 现有 TXT / EPUB / PDF 导入实现。未知后缀不崩：写诊断日志 + UI toast 提示。
-fn import_book(store: &Store, books: &mut Vec<Book>, toast: &mut Option<String>, data_root: &Path) {
+/// 启动一次异步导入：文件选择必须在 UI 线程（rfd），其余全部丢给工作线程。
+fn start_import(job: &mut ImportJob, toast: &mut Option<String>, data_root: &Path) {
     let picked = rfd::FileDialog::new()
         .add_filter("书籍", &["txt", "epub", "pdf"])
         .pick_file();
@@ -256,177 +280,112 @@ fn import_book(store: &Store, books: &mut Vec<Book>, toast: &mut Option<String>,
         *toast = Some("已取消导入".to_string());
         return;
     };
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "txt" => import_txt_path(store, books, toast, data_root, &path),
-        "epub" => import_epub_path(store, books, toast, data_root, &path),
-        "pdf" => import_pdf_path(store, books, toast, data_root, &path),
-        other => {
-            crate::diag::log_line(&format!(
-                "import rejected: unknown extension {:?} for {}",
-                other,
-                path.display()
-            ));
-            *toast = Some(format!(
-                "无法识别的书籍格式「{}」，仅支持 TXT / EPUB / PDF",
-                if other.is_empty() { "无扩展名" } else { other }
-            ));
-        }
-    }
+    job.start(path, data_root.to_path_buf());
 }
 
-fn import_txt_path(
+/// 工作线程交付的载荷 → **UI 线程**入库（rusqlite Connection 不跨线程）。
+fn finish_import(
     store: &Store,
     books: &mut Vec<Book>,
     toast: &mut Option<String>,
-    data_root: &Path,
-    path: &Path,
+    payload: ImportPayload,
 ) {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(e) => {
-            *toast = Some(format!("读取失败: {e}"));
-            return;
-        }
-    };
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unnamed.txt");
-
-    let imp = match youmeng_core::import::import_txt_bytes(&bytes, file_name, data_root) {
-        Ok(v) => v,
-        Err(e) => {
-            *toast = Some(format!("导入失败: {e}"));
-            return;
-        }
-    };
-
-    let title = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("未命名")
-        .to_string();
-
-    match store.insert_book(None, &title, None, path.to_str(), &imp.normalized_text) {
-        Ok(item_id) => {
-            // 章节扫描并持久化到 toc_entries。
-            let toc = youmeng_core::import::scan_chapters(&imp.normalized_text);
-            let entries: Vec<(String, i64, i64)> = toc
-                .iter()
-                .map(|e| (e.title.clone(), e.level, e.start_char_offset as i64))
-                .collect();
-            let _ = store.insert_toc_entries(item_id, &entries);
-            *books = store.list_books().unwrap_or_default();
-            *toast = Some(format!(
-                "已导入《{}》 编码={} · {} 码元 · {} 章",
-                title,
-                imp.detected_encoding,
-                imp.normalized_character_length,
-                toc.len()
-            ));
-        }
-        Err(e) => *toast = Some(format!("写入失败: {e}")),
+    match payload {
+        ImportPayload::Txt {
+            title,
+            source,
+            text,
+            encoding,
+            char_len,
+            toc,
+        } => match store.insert_book(None, &title, None, source.as_deref(), &text) {
+            Ok(item_id) => {
+                let _ = store.insert_toc_entries(item_id, &toc);
+                *books = store.list_books().unwrap_or_default();
+                *toast = Some(format!(
+                    "已导入《{title}》 编码={encoding} · {char_len} 码元 · {} 章",
+                    toc.len()
+                ));
+            }
+            Err(e) => *toast = Some(format!("写入失败: {e}")),
+        },
+        ImportPayload::Epub {
+            title,
+            author,
+            source,
+            text,
+            char_len,
+            chapters,
+            images,
+            images_stored,
+        } => match store.insert_book_with_format(
+            None,
+            &title,
+            author.as_deref(),
+            source.as_deref(),
+            &text,
+            BookFormat::Epub,
+        ) {
+            Ok(item_id) => {
+                let _ = store.insert_toc_entries(item_id, &chapters);
+                let _ = store.save_book_images(item_id, &images);
+                *books = store.list_books().unwrap_or_default();
+                *toast = Some(format!(
+                    "已导入 EPUB《{title}》 {} 章 · {char_len} 码元 · {images_stored}/{} 图片落盘",
+                    chapters.len(),
+                    images.len()
+                ));
+            }
+            Err(e) => *toast = Some(format!("写入失败: {e}")),
+        },
+        ImportPayload::Pdf {
+            title,
+            source_path,
+            byte_length,
+        } => match store.insert_pdf_book(None, &title, None, Some(source_path.as_str())) {
+            Ok(_) => {
+                *books = store.list_books().unwrap_or_default();
+                *toast = Some(format!(
+                    "已导入 PDF《{title}》 {byte_length} 字节 · 页数打开时读取"
+                ));
+            }
+            Err(e) => *toast = Some(format!("写入失败: {e}")),
+        },
     }
 }
 
-fn import_epub_path(
-    store: &Store,
-    books: &mut Vec<Book>,
-    toast: &mut Option<String>,
-    data_root: &Path,
-    path: &Path,
-) {
-    let imp = match youmeng_core::import::import_epub_file(path, data_root) {
-        Ok(v) => v,
-        Err(e) => {
-            *toast = Some(format!("EPUB 导入失败: {e}"));
-            return;
-        }
-    };
-    match store.insert_book_with_format(
-        None,
-        &imp.title,
-        imp.author.as_deref(),
-        path.to_str(),
-        &imp.normalized_text,
-        BookFormat::Epub,
-    ) {
-        Ok(item_id) => {
-            let entries: Vec<(String, i64, i64)> = imp
-                .chapters
-                .iter()
-                .map(|c| (c.title.clone(), c.level, c.start_char_offset as i64))
-                .collect();
-            let _ = store.insert_toc_entries(item_id, &entries);
-            // 插图资产清单（落盘路径 + 正文偏移 + alt）持久化，供阅读页按页加载。
-            let images: Vec<BookImage> = imp
-                .images
-                .iter()
-                .map(|i| BookImage {
-                    text_offset: i.text_offset,
-                    storage_path: i.storage_path.clone(),
-                    alt: i.src.clone(),
-                })
-                .collect();
-            let stored = images
-                .iter()
-                .filter(|i| i.storage_path.is_some())
-                .count();
-            let _ = store.save_book_images(item_id, &images);
-            *books = store.list_books().unwrap_or_default();
-            *toast = Some(format!(
-                "已导入 EPUB《{}》 {} 章 · {} 码元 · {}/{} 图片落盘",
-                imp.title,
-                imp.chapters.len(),
-                imp.normalized_character_length,
-                stored,
-                imp.images.len()
-            ));
-        }
-        Err(e) => *toast = Some(format!("写入失败: {e}")),
-    }
-}
-
-#[cfg(feature = "pdf")]
-fn import_pdf_path(
-    store: &Store,
-    books: &mut Vec<Book>,
-    toast: &mut Option<String>,
-    data_root: &Path,
-    path: &Path,
-) {
-    let imp = match youmeng_core::import::import_pdf_file(path, data_root) {
-        Ok(v) => v,
-        Err(e) => {
-            *toast = Some(format!("PDF 导入失败: {e}"));
-            return;
-        }
-    };
-    // 记录复制落盘后的 source.pdf 路径（原文件移动/删除后仍可阅读）。
-    match store.insert_pdf_book(None, &imp.title, None, Some(imp.source_path.as_str())) {
-        Ok(_) => {
-            *books = store.list_books().unwrap_or_default();
-            *toast = Some(format!(
-                "已导入 PDF《{}》 {} 字节 · 页数打开时读取",
-                imp.title, imp.byte_length
-            ));
-        }
-        Err(e) => *toast = Some(format!("写入失败: {e}")),
-    }
-}
-
-#[cfg(not(feature = "pdf"))]
-fn import_pdf_path(
-    _store: &Store,
-    _books: &mut Vec<Book>,
-    toast: &mut Option<String>,
-    _data_root: &Path,
-    _path: &Path,
-) {
-    *toast = Some("当前构建未启用 PDF 支持".to_string());
+/// 导入进度面板：阶段中文名 + 进度条 + 取消。
+fn import_progress_panel(ui: &mut Ui, p: &Palette, job: &mut ImportJob) {
+    widgets::card(ui, p, |ui| {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("正在导入：{}", job.source_name))
+                    .size(tokens::FONT_BODY_MEDIUM)
+                    .color(p.on_surface),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::outlined_button(ui, p, "取消").clicked() {
+                    job.request_cancel();
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.add(
+            egui::ProgressBar::new(job.progress.fraction.clamp(0.0, 1.0))
+                .desired_width(ui.available_width())
+                .text(job.progress.stage.label()),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "阶段 {}/{}",
+                job.progress.stage.index() + 1,
+                ImportStage::total()
+            ))
+            .size(tokens::FONT_BODY_SMALL)
+            .color(p.on_surface_variant),
+        );
+    });
+    ui.add_space(8.0);
 }

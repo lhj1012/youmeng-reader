@@ -165,8 +165,8 @@ pub enum ReaderViewMode {
 impl ReaderViewMode {
     pub fn label(self) -> &'static str {
         match self {
-            ReaderViewMode::Paged => "分页",
-            ReaderViewMode::Scroll => "滚动",
+            ReaderViewMode::Paged => "定时翻页",
+            ReaderViewMode::Scroll => "连续滚动",
         }
     }
 }

@@ -291,15 +291,15 @@ fn behavior_tab(
 ) -> bool {
     let mut changed = false;
 
-    widgets::section_label(ui, p, "阅读模式（本书）");
+    widgets::section_label(ui, p, "自动阅读方式");
     widgets::card(ui, p, |ui| {
         ui.add_space(8.0);
         changed |= enum_segmented(
             ui,
             p,
             &[
-                (ReaderViewMode::Paged, "分页"),
-                (ReaderViewMode::Scroll, "滚动"),
+                (ReaderViewMode::Paged, "定时翻页"),
+                (ReaderViewMode::Scroll, "连续滚动"),
             ],
             view_mode,
         );

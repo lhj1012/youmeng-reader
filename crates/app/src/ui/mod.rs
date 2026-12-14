@@ -9,6 +9,7 @@
 pub mod app_settings_ui;
 pub mod autorea;
 pub mod bookshelf;
+pub mod import_job;
 pub mod paging;
 pub mod reader;
 pub mod settings_panel;
@@ -101,15 +102,27 @@ pub struct ReaderSession {
     pub show_bookmarks: bool,
     pub show_search: bool,
     pub show_controls: bool,
-    /// 最近一次用户交互时刻：控制条显示后 4 秒无操作自动隐藏（见 reader.rs）。
+    /// 最近一次用户交互时刻：**仅在自动阅读进行中**用于 2.5 秒后隐藏 chrome
+    /// （对齐 xaocen `readerAutomationHideAfter = 2500ms`）；正常阅读永不自动隐藏。
     pub last_interaction: std::time::Instant,
     pub search_query: String,
     pub search_hits: Vec<youmeng_core::search::SearchHit>,
     pub settings_tab: SettingsTab,
-    /// 本书阅读模式（分页 / 滚动）。
+    /// 本书自动阅读驱动方式（连续滚动 / 定时翻页）——**只影响自动阅读**，
+    /// 正文本身始终可滚动，翻页键只是「跳到相邻页边界」的快捷操作。
     pub view_mode: ReaderViewMode,
-    /// 滚动模式下的纵向偏移（像素）。
+    /// 正文纵向滚动偏移（像素）——滚动是常态，ScrollArea 的真实 offset 每帧回写到这里。
     pub scroll_offset: f32,
+    /// 待注入 ScrollArea 的一次性滚动目标（翻页 / 跳转 / 自动阅读推进用）。
+    pub pending_scroll: Option<f32>,
+    /// 滚动内容顶部内边距（像素），用于 offset ↔ 元素坐标换算。
+    pub scroll_pad_top: f32,
+    /// 上次把滚动进度写回数据库的时刻（自动阅读连续滚动时节流用）。
+    pub last_persist: std::time::Instant,
+    /// 上一帧自动阅读是否在推进（用于检测「刚启动 / 刚停止」）。
+    pub prev_auto_active: bool,
+    /// chrome 当前是否是被自动阅读计时隐藏的（区别于用户手动隐藏）。
+    pub auto_hidden: bool,
     last_layout: Option<LayoutSig>,
     /// 打开时待恢复的进度偏移（首个测量分页完成后消费）。
     pending_restore: Option<usize>,
@@ -155,13 +168,18 @@ impl ReaderSession {
             show_toc: false,
             show_bookmarks: false,
             show_search: false,
-            show_controls: false,
+            show_controls: true,
             last_interaction: std::time::Instant::now(),
             search_query: String::new(),
             search_hits: Vec::new(),
             settings_tab: SettingsTab::Layout,
             view_mode: ReaderViewMode::Paged,
             scroll_offset: 0.0,
+            pending_scroll: None,
+            scroll_pad_top: 0.0,
+            last_persist: std::time::Instant::now(),
+            prev_auto_active: false,
+            auto_hidden: false,
             last_layout: None,
             pending_restore: if restore_locator > 0 {
                 Some(restore_locator)
@@ -211,13 +229,18 @@ impl ReaderSession {
             show_toc: false,
             show_bookmarks: false,
             show_search: false,
-            show_controls: false,
+            show_controls: true,
             last_interaction: std::time::Instant::now(),
             search_query: String::new(),
             search_hits: Vec::new(),
             settings_tab: SettingsTab::Layout,
             view_mode: ReaderViewMode::Paged,
             scroll_offset: 0.0,
+            pending_scroll: None,
+            scroll_pad_top: 0.0,
+            last_persist: std::time::Instant::now(),
+            prev_auto_active: false,
+            auto_hidden: false,
             last_layout: None,
             pending_restore: None,
             applied_font: None,
@@ -250,10 +273,85 @@ impl ReaderSession {
         if self.format.is_pdf() {
             // PDF 复用 `locator` 字段存 0 基页索引。
             self.page_index
+        } else if !self.scroll_elements.is_empty() {
+            // 正文统一可滚动：当前位置由滚动偏移换算（与 ScrollArea 真实 offset 同步）。
+            self.locator_for_scroll_y(self.scroll_offset)
         } else if let Some(&(s, _)) = self.pages.get(self.page_index) {
             s
         } else {
             self.pending_restore.unwrap_or(0)
+        }
+    }
+
+    /// 滚动内容偏移 `y`（像素，含顶部内边距）→ 全文 UTF-16 偏移。
+    pub fn locator_for_scroll_y(&self, y: f32) -> usize {
+        let mut acc = self.scroll_pad_top;
+        let mut last = 0usize;
+        for e in &self.scroll_elements {
+            let h = e.height();
+            if y < acc + h {
+                return match e {
+                    paging::PageElement::TextRow { start, .. } => *start,
+                    paging::PageElement::ImageBlock { .. } => last,
+                };
+            }
+            acc += h;
+            if let paging::PageElement::TextRow { start, .. } = e {
+                last = *start;
+            }
+        }
+        last
+    }
+
+    /// 全文 UTF-16 偏移 → 滚动内容偏移（像素）。取首个 `start >= locator` 的文本行顶边。
+    pub fn scroll_y_for_locator(&self, locator: usize) -> f32 {
+        let mut acc = self.scroll_pad_top;
+        for e in &self.scroll_elements {
+            if let paging::PageElement::TextRow { start, .. } = e {
+                if *start >= locator {
+                    return acc;
+                }
+            }
+            acc += e.height();
+        }
+        acc
+    }
+
+    /// 滚动内容总高度（像素）。
+    pub fn scroll_content_height(&self) -> f32 {
+        self.scroll_elements.iter().map(|e| e.height()).sum::<f32>() + self.scroll_pad_top
+    }
+
+    /// 翻页（滚动是常态）：跳到相邻「页边界」对应的滚动偏移。
+    /// 页边界来自 `ensure_measured` 的分页结果；返回是否真的移动了。
+    pub fn page_jump_scroll(&mut self, forward: bool) -> bool {
+        if self.pages.is_empty() {
+            return false;
+        }
+        let cur = self.current_locator();
+        let idx = paging::page_index_for_locator(&self.pages, cur);
+        let target_idx = if forward {
+            if idx + 1 >= self.pages.len() {
+                return false;
+            }
+            idx + 1
+        } else {
+            if idx == 0 {
+                return false;
+            }
+            idx - 1
+        };
+        let loc = self.pages[target_idx].0;
+        self.pending_scroll = Some(self.scroll_y_for_locator(loc));
+        self.page_index = target_idx;
+        true
+    }
+
+    /// 跳转到指定 UTF-16 偏移：PDF 走页索引，文本走滚动偏移。
+    pub fn jump_to_locator(&mut self, locator: usize) {
+        self.goto_locator(locator);
+        if !self.format.is_pdf() {
+            self.pending_scroll = Some(self.scroll_y_for_locator(locator));
         }
     }
 
@@ -372,6 +470,21 @@ impl ReaderSession {
         self.scroll_sig = Some(sig);
     }
 
+    /// 取走「打开书籍时待恢复的进度」（一次性）。
+    pub fn take_pending_restore(&mut self) -> Option<usize> {
+        self.pending_restore.take()
+    }
+
+    /// 把待恢复进度换算成一次性滚动目标（需在 `ensure_scroll_layout` 之后调用）。
+    pub fn restore_locator(&mut self, locator: usize) {
+        if self.scroll_elements.is_empty() {
+            self.pending_restore = Some(locator);
+            return;
+        }
+        self.page_index = paging::page_index_for_locator(&self.pages, locator);
+        self.pending_scroll = Some(self.scroll_y_for_locator(locator));
+    }
+
     /// 跳转到指定 UTF-16 偏移所在页。
     pub fn goto_locator(&mut self, locator: usize) {
         if self.pages.is_empty() {
@@ -427,6 +540,8 @@ pub struct YoumengApp {
     pub settings_page_tab: SettingsPageTab,
     /// 第一帧是否已写日志（`GUI: first frame rendered` + GL 版本），只写一次。
     first_frame_logged: bool,
+    /// 异步导入任务（书架页持有；工作线程 + 进度面板）。
+    pub import_job: import_job::ImportJob,
 }
 
 impl YoumengApp {
@@ -499,6 +614,7 @@ impl YoumengApp {
             recording_command: None,
             settings_page_tab: SettingsPageTab::Theme,
             first_frame_logged: false,
+            import_job: import_job::ImportJob::new(),
         }
     }
 
@@ -850,6 +966,7 @@ impl YoumengApp {
                             &mut self.shelf_books,
                             &mut self.toast,
                             &self.data_root,
+                            &mut self.import_job,
                         );
                     }
                     Screen::Me => {
