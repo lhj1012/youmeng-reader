@@ -114,6 +114,34 @@ mod theme_tests {
     }
 
     #[test]
+    fn embedded_l3_font_covers_extension_ideographs_and_coexists_with_misans() {
+        use ab_glyph::Font as _;
+        let normal = ab_glyph::FontArc::try_from_slice(CJK_FONT).expect("MiSans Normal 可解析");
+        let l3 = ab_glyph::FontArc::try_from_slice(CJK_FONT_L3).expect("MiSans L3 可解析");
+        assert!(l3.glyph_count() > normal.glyph_count(), "L3 是增量字体，字形应更多");
+        // 扩展 B 区汉字：MiSans Normal 没有，MiSans L3 提供。
+        for ch in ['𠀀', '𠀁', '𠀂'] {
+            assert!(l3.glyph_id(ch).0 != 0, "MiSans L3 缺少扩展字 {ch}");
+            assert_eq!(normal.glyph_id(ch).0, 0, "MiSans Normal 不应包含扩展字 {ch}");
+        }
+        // 常用字仍由 MiSans Normal 命中（两者共存，Normal 优先）。
+        assert!(normal.glyph_id('中').0 != 0);
+    }
+
+    #[test]
+    fn font_family_orders_misans_normal_then_l3_fallback() {
+        use egui::FontFamily;
+        let defs = base_font_definitions();
+        let fam = defs.families.get(&FontFamily::Proportional).unwrap();
+        let i_n = fam.iter().position(|n| n == "cjk").expect("cjk 家族项存在");
+        let i_l3 = fam.iter().position(|n| n == "cjk_l3").expect("cjk_l3 家族项存在");
+        assert_eq!(i_l3, i_n + 1, "MiSans L3 应紧跟 MiSans Normal 作为增量回退");
+        assert!(defs.font_data.contains_key("cjk_l3"));
+        let mono = defs.families.get(&FontFamily::Monospace).unwrap();
+        assert!(mono.iter().any(|n| n == "cjk_l3"));
+    }
+
+    #[test]
     fn install_font_copies_valid_font_and_rejects_bad_file() {
         let root = std::env::temp_dir().join(format!(
             "youmeng_font_import_test_{}_{}",

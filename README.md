@@ -9,7 +9,7 @@ Windows 原生构建入口立起来，作为后续逐步替换的工程地基。
 - 提供一份 `windows-2022` 原生 CI，用来验证 MuPDF 能否在 MSVC 下编译（下一步接入 PDF）。
 
 
-> **当前版本：v1.0.0（首个正式版）** · Windows x64 绿色包见 GitHub Releases。
+> **当前版本：v1.0.1** · Windows x64 绿色包见 GitHub Releases。
 
 ## v1.0.0 主要功能
 
@@ -21,7 +21,7 @@ Windows 原生构建入口立起来，作为后续逐步替换的工程地基。
 - 窗口：记住上次窗口大小；窗口缩放不卡顿（时间片渐进重排）
 - 托盘：按 xaocen 方式由主窗口托管，默认托盘显示、状态栏（任务栏按钮）隐藏
 - 性能：进程优先级「高于正常」、可选显卡加速
-- 字体：内置 MiSans Normal；支持从 Aa 设置导入 .ttf / .otf
+- 字体：内置 MiSans Normal + MiSans L3 增量字体；支持从 Aa 设置导入 .ttf / .otf
 
 ---
 

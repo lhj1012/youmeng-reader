@@ -382,21 +382,29 @@ pub fn apply_material_style(ctx: &Context, theme: Theme) {
 /// `../../assets/fonts/MiSans-Normal.ttf` -> `crates/app/assets/fonts/MiSans-Normal.ttf`
 pub(crate) const CJK_FONT: &[u8] = include_bytes!("../../assets/fonts/MiSans-Normal.ttf");
 
+/// 内置 MiSans L3 增量字体：覆盖 MiSans Normal 没有的 6 万多个扩展区汉字
+/// （CJK 扩展 B 及以后，U+20000 起）。
+///
+/// 与 MiSans Normal 共存：在同一字体家族里 Normal 第一、L3 紧随其后，
+/// 常用字先命中 Normal，Normal 没有的稀有字由 L3 回退补上。
+pub(crate) const CJK_FONT_L3: &[u8] = include_bytes!("../../assets/fonts/MiSans-L3.ttf");
+
 /// 构造带内置 CJK 字体的 `FontDefinitions`：
-/// - `Proportional` 家族**首位**插入 `cjk`（正文 / 界面优先用中文字体）；
-/// - `Monospace` 家族**末尾**追加 `cjk`（等宽缺字时回退到中文）。
-fn base_font_definitions() -> FontDefinitions {
+/// - `Proportional` 家族**首位**插入 `cjk`（正文 / 界面优先用中文字体），
+///   其后是 `cjk_l3`（MiSans L3 增量字体，与 MiSans 共存按序回退）；
+/// - `Monospace` 家族**末尾**追加 `cjk`、`cjk_l3`（等宽缺字时回退到中文）。
+pub(crate) fn base_font_definitions() -> FontDefinitions {
     let mut defs = FontDefinitions::default();
     defs.font_data
         .insert("cjk".to_owned(), FontData::from_static(CJK_FONT));
-    defs.families
-        .entry(FontFamily::Proportional)
-        .or_default()
-        .insert(0, "cjk".to_owned());
-    defs.families
-        .entry(FontFamily::Monospace)
-        .or_default()
-        .push("cjk".to_owned());
+    defs.font_data
+        .insert("cjk_l3".to_owned(), FontData::from_static(CJK_FONT_L3));
+    let prop = defs.families.entry(FontFamily::Proportional).or_default();
+    prop.insert(0, "cjk".to_owned());
+    prop.insert(1, "cjk_l3".to_owned());
+    let mono = defs.families.entry(FontFamily::Monospace).or_default();
+    mono.push("cjk".to_owned());
+    mono.push("cjk_l3".to_owned());
     defs
 }
 
@@ -495,8 +503,8 @@ pub fn apply_reader_font(
         .unwrap_or(name);
     let path = data_root.join("fonts").join(safe_name);
     let bytes = std::fs::read(&path).map_err(|e| format!("读取字体 {path:?} 失败: {e}"))?;
-    // 以内置 CJK 字体为基底：用户字体放 Proportional 首位，内置 cjk 退居次席作为
-    // 中文回退（用户字体若无中文字形，汉字仍能正常显示）。
+    // 以内置 CJK 字体为基底：用户字体放 Proportional 首位，内置 cjk（MiSans Normal）
+    // 与 cjk_l3（MiSans L3 增量）退居次席作为中文回退（用户字体缺字仍能补上）。
     let mut defs = base_font_definitions();
     defs.font_data
         .insert("user_font".to_owned(), FontData::from_owned(bytes));

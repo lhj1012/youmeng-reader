@@ -7,11 +7,19 @@
 use ab_glyph::{point, Font, FontArc, Glyph, PxScale};
 
 const CJK_FONT: &[u8] = include_bytes!("../assets/fonts/MiSans-Normal.ttf");
+const CJK_FONT_L3: &[u8] = include_bytes!("../assets/fonts/MiSans-L3.ttf");
 
 fn main() {
     println!("embedded font bytes = {} (≈ {:.2} MiB)", CJK_FONT.len(), CJK_FONT.len() as f64 / 1048576.0);
+    println!("embedded L3 font bytes = {} (≈ {:.2} MiB)", CJK_FONT_L3.len(), CJK_FONT_L3.len() as f64 / 1048576.0);
 
     let font = FontArc::try_from_slice(CJK_FONT).expect("ab_glyph 解析内置字体失败");
+    let l3 = FontArc::try_from_slice(CJK_FONT_L3).expect("ab_glyph 解析 MiSans L3 失败");
+    println!("MiSans L3 glyph_count = {}", l3.glyph_count());
+    for ch in ['𠀀', '𠀁', '𠀂'] {
+        assert!(l3.glyph_id(ch).0 != 0, "MiSans L3 缺少扩展字 {ch}");
+        assert_eq!(font.glyph_id(ch).0, 0, "MiSans Normal 不应包含扩展字 {ch}");
+    }
     // FontArc 持有单一 face；面数恒为 1（这是从 .ttc 抽出的单个 OTF face）。
     println!(
         "parsed OK: faces = 1, units_per_em = {:?}, glyph_count = {}",
