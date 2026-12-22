@@ -19,7 +19,7 @@ name = "pdf_probe"
 path = "examples/pdf_probe.rs"
 required-features = ["pdf"]
 
-# 验证内置 CJK 字体（include_bytes 的 NotoSansSC 子集）能被 ab_glyph 解析、
+# 验证内置 CJK 字体（include_bytes 的 MiSans Normal）能被 ab_glyph 解析、
 # 且含常用汉字字形。`cargo run -p youmeng-app --example font_probe`。
 [[example]]
 name = "font_probe"
@@ -37,6 +37,8 @@ egui.workspace = true
 rfd.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
+# 主窗口 HWND 提取（eframe Frame 实现 HasWindowHandle）→ 任务栏 / 托盘集成。
+raw-window-handle = "0.6"
 
 # EPUB 插图解码为 RGBA（PNG/JPEG/GIF/WebP/BMP），再上传 egui 纹理显示。
 image = { version = "0.25", default-features = false, features = [
@@ -46,6 +48,8 @@ image = { version = "0.25", default-features = false, features = [
     "webp",
     "bmp",
 ] }
+# 导入字体时先解析校验，避免损坏文件进入 egui 字形缓存。
+ab_glyph = "0.2"
 
 # MuPDF 0.8.0：关闭默认 feature，避免连带编译 js/xps/svg/html/tesseract 等重型后端。
 # - `base14-fonts`：内置 Helvetica 等 base14 字体（latin PDF 无需系统字体即可渲染）。
@@ -58,5 +62,3 @@ mupdf = { version = "0.8.0", optional = true, default-features = false, features
 [dev-dependencies]
 # 测试中构造最小 EPUB（含 1 张 PNG）用。
 zip = { version = "2", default-features = false, features = ["deflate"] }
-# font_probe 示例用：直接解析内置 CJK 字体并检查汉字字形（与 egui 内部同一 crate）。
-ab_glyph = "0.2"

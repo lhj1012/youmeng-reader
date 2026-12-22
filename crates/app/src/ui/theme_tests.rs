@@ -31,10 +31,13 @@ mod theme_tests {
 
     #[test]
     fn geometry_tokens_match_flutter() {
-        // app_tokens.dart: radiusSmall 10 / radiusMedium 14 / controlHeight 44 / iconSize 22
+        // Reader/navigation tokens keep M3 geometry; settings controls are intentionally
+        // denser (stage15: controlHeight 36) after user feedback that settings were too large.
         assert_eq!(tokens::RADIUS_SMALL, 10.0);
         assert_eq!(tokens::RADIUS_MEDIUM, 14.0);
-        assert_eq!(tokens::CONTROL_HEIGHT, 44.0);
+        assert_eq!(tokens::CONTROL_HEIGHT, 36.0);
+        assert_eq!(tokens::AA_CONTROL_HEIGHT, 32.0);
+        assert_eq!(tokens::FONT_BUTTON, 13.0);
         assert_eq!(tokens::ICON_SIZE, 22.0);
         // library_page.dart grid params
         assert_eq!(tokens::SHELF_GRID_MAX_EXTENT, 440.0);
@@ -99,5 +102,54 @@ mod theme_tests {
                 let _ = widgets::outlined_button(ui, &p, "取消");
             });
         });
+    }
+
+    #[test]
+    fn embedded_font_contains_common_chinese_glyphs() {
+        use ab_glyph::Font as _;
+        let font = ab_glyph::FontArc::try_from_slice(CJK_FONT).expect("内置字体可解析");
+        for ch in ['中', '文', '出', '过', '重', '生', '第', '章'] {
+            assert!(font.glyph_id(ch).0 != 0, "内置字体缺少常用字：{ch}");
+        }
+    }
+
+    #[test]
+    fn install_font_copies_valid_font_and_rejects_bad_file() {
+        let root = std::env::temp_dir().join(format!(
+            "youmeng_font_import_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let src = root.join("EmbeddedTest.otf");
+        std::fs::write(&src, CJK_FONT).unwrap();
+        let imported = install_font(&root, &src).expect("合法字体可导入");
+        assert_eq!(imported.name, "EmbeddedTest.otf");
+        assert!(!imported.missing_common);
+        let copied = root.join("fonts").join("EmbeddedTest.otf");
+        assert_eq!(std::fs::read(&copied).unwrap(), CJK_FONT);
+
+        let bad = root.join("bad.ttf");
+        std::fs::write(&bad, b"not a font").unwrap();
+        assert!(install_font(&root, &bad).is_err());
+        assert!(!root.join("fonts").join("bad.ttf").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_simhei_when_available_on_windows() {
+        let source = std::path::Path::new("C:/Windows/Fonts/simhei.ttf");
+        if !source.exists() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("youmeng_simhei_test_{}", std::process::id()));
+        let imported = install_font(&root, source).expect("simhei 可解析并导入");
+        assert_eq!(imported.name, "simhei.ttf");
+        assert!(!imported.missing_common, "simhei 应包含出/过等常用字");
+        assert!(root.join("fonts").join("simhei.ttf").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

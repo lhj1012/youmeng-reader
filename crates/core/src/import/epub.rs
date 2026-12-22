@@ -629,6 +629,10 @@ fn extract_html(html: &str) -> DocExtract {
     let mut heading_buf = String::new();
     let mut heading_start: Option<usize> = None;
     let mut skip: usize = 0;
+    // `<head>` contains only metadata (`<title>`, style/link/meta). Feeding its text
+    // into the body made every spine document start with a duplicate of its own title
+    // (the so-called "two tables of contents" in the reading body). Ignore it entirely.
+    let mut in_head = false;
 
     let mut i = 0usize;
     while i < cv.len() {
@@ -670,6 +674,13 @@ fn extract_html(html: &str) -> DocExtract {
                 .to_ascii_lowercase();
 
             match name.as_str() {
+                "head" => {
+                    if closing {
+                        in_head = false;
+                    } else if !self_close {
+                        in_head = true;
+                    }
+                }
                 "script" | "style" => {
                     if closing {
                         skip = skip.saturating_sub(1);
@@ -738,7 +749,7 @@ fn extract_html(html: &str) -> DocExtract {
                 s.push(cv[j]);
                 j += 1;
             }
-            if skip == 0 {
+            if skip == 0 && !in_head {
                 let hb = heading_level;
                 b.push_text(&s, bold > 0, italic > 0, hb);
                 if hb.is_some() {
@@ -1030,6 +1041,88 @@ fn _assert_write() {
     fn _f<T: Write>() {}
 }
 
+/// Detect rows accidentally extracted from XHTML `<head><title>` by older versions.
+///
+/// Legacy `extract_html` did not skip `<head>`, so every spine document began with
+/// `<title>…</title>` followed by pretty-print whitespace. The body heading then appeared
+/// again right below it (`h1`/`h2`). Candidates are non-empty lines with trailing spaces
+/// whose next non-empty line repeats the same title, or (for a cover page) starts with the
+/// image placeholder. Returns half-open UTF-16 removal ranges including the line newline.
+pub fn legacy_head_title_removals(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    let total_units = text.encode_utf16().count();
+    let lines: Vec<&str> = text.split('\n').collect();
+    for (i, line) in lines.iter().enumerate() {
+        let units = line.encode_utf16().count();
+        let line_start = offset;
+        offset += units + 1; // include the following '\n' (last line allowance harmless)
+        if line.is_empty() || line.trim_end().len() == line.len() {
+            continue;
+        }
+        let title = line.trim();
+        if title.is_empty() {
+            continue;
+        }
+        let mut next_idx = i + 1;
+        while next_idx < lines.len() && lines[next_idx].trim().is_empty() {
+            next_idx += 1;
+        }
+        let Some(next) = lines.get(next_idx) else {
+            continue;
+        };
+        let next_trim = next.trim();
+        let looks_like_head_artifact = next_trim == title
+            || next_trim.starts_with('\u{FFFC}')
+            || (title == "封面" && next_trim.is_empty());
+        if looks_like_head_artifact {
+            let end = (line_start + units + 1).min(total_units);
+            if end > line_start {
+                out.push((line_start, end));
+            }
+        }
+    }
+    out
+}
+
+/// Remove UTF-16 ranges from `text` (used once to repair legacy imported EPUB rows).
+pub fn remove_utf16_ranges(text: &str, ranges: &[(usize, usize)]) -> String {
+    if ranges.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut ri = 0usize;
+    for ch in text.chars() {
+        let w = ch.len_utf16();
+        while ri < ranges.len() && cursor >= ranges[ri].1 {
+            ri += 1;
+        }
+        let keep = !(ri < ranges.len() && cursor >= ranges[ri].0 && cursor < ranges[ri].1);
+        if keep {
+            out.push(ch);
+        }
+        cursor += w;
+    }
+    out
+}
+
+/// Map an old UTF-16 locator into the repaired text. Locators inside a removed head-title
+/// row collapse to the start of the following real heading.
+pub fn map_utf16_locator(locator: usize, ranges: &[(usize, usize)]) -> usize {
+    let mut removed = 0usize;
+    for &(s, e) in ranges {
+        if locator >= e {
+            removed += e - s;
+        } else if locator > s {
+            return s.saturating_sub(removed);
+        } else {
+            break;
+        }
+    }
+    locator.saturating_sub(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1221,5 +1314,48 @@ mod tests {
         let out = dir.join("books/epub").join(&imp.content_hash);
         assert!(std::path::Path::new(storage).starts_with(&out));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xhtml_head_titles_never_become_body_text() {
+        let html = r#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head>
+  <title>第一卷 第1章 重生</title>
+  <style>body { color: red; }</style>
+  <meta charset="utf-8"/>
+</head><body>
+  <h1>第一卷 第1章 重生</h1>
+  <p>正文只应出现一次标题。</p>
+</body></html>"#;
+        let ex = extract_html(html);
+        assert_eq!(ex.text.matches("第一卷 第1章 重生").count(), 1, "text={:?}", ex.text);
+        assert!(ex.text.starts_with("第一卷 第1章 重生"), "head metadata leaked: {:?}", ex.text);
+        assert!(!ex.text.contains("color: red"));
+        assert_eq!(ex.headings.len(), 1);
+        assert_eq!(ex.headings[0], (0, "第一卷 第1章 重生".to_string()));
+        assert!(ex.runs.iter().any(|r| r.heading == Some(1) && r.start_char_offset == 0));
+    }
+
+    #[test]
+    fn legacy_head_artifact_repair_removes_only_pretty_print_titles() {
+        let old = "封面    \n\u{FFFC}\n\n\n重生1958    \n重生1958\n小鱼吃辣椒\n第一卷 第1章 重生    \n第一卷 第1章 重生\n08年的冬天。";
+        let ranges = legacy_head_title_removals(old);
+        assert_eq!(ranges.len(), 3, "cover + book title + chapter title only");
+        let units: Vec<u16> = old.encode_utf16().collect();
+        let removed: Vec<String> = ranges
+            .iter()
+            .map(|&(s, e)| String::from_utf16_lossy(&units[s..e]))
+            .collect();
+        assert_eq!(removed, vec!["封面    \n", "重生1958    \n", "第一卷 第1章 重生    \n"]);
+        let new = remove_utf16_ranges(old, &ranges);
+        assert_eq!(new, "\u{FFFC}\n\n\n重生1958\n小鱼吃辣椒\n第一卷 第1章 重生\n08年的冬天。");
+        assert_eq!(new.matches("第一卷 第1章 重生").count(), 1);
+        // Old locator at the start of a removed head row maps to the following real heading.
+        let old_chapter_loc = old.find("第一卷").unwrap();
+        let old_chapter_utf16: usize = old[..old_chapter_loc].encode_utf16().count();
+        let new_chapter_loc = new.find("第一卷").unwrap();
+        let new_chapter_utf16: usize = new[..new_chapter_loc].encode_utf16().count();
+        assert_eq!(map_utf16_locator(old_chapter_utf16, &ranges), new_chapter_utf16);
+        assert_eq!(remove_utf16_ranges(&new, &legacy_head_title_removals(&new)), new);
     }
 }

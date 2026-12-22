@@ -24,8 +24,8 @@ pub fn color32_to_argb(c: Color32) -> u32 {
 }
 
 /// 解析当前偏好下的 (正文色, 背景色)。
-pub fn resolve_theme(prefs: &ReaderPreferences) -> (Color32, Color32) {
-    let dark = matches!(prefs.theme_mode, ThemeMode::Dark);
+pub fn resolve_theme(ctx: &Context, prefs: &ReaderPreferences) -> (Color32, Color32) {
+    let dark = resolve_dark(ctx, prefs.theme_mode);
     let base = prefs.palette_id.colors();
     let (mut text_u, mut bg_u) = if let Some(p) = base {
         if dark {
@@ -58,9 +58,9 @@ pub fn resolve_theme(prefs: &ReaderPreferences) -> (Color32, Color32) {
 ///
 /// 与 Flutter `AppTheme.dark()/light()` 对齐：背景/表面/主色/描边全部使用
 /// `lib/design/tokens/app_tokens.dart` 里的 hex；圆角/控件高度/间距使用同一 token 表。
-pub fn apply_app_theme(ctx: &Context, mode: ThemeMode) {
-    // 解析实际明暗：System 跟随系统，缺省（无系统上报）走品牌深色。
-    let dark = match mode {
+/// 解析当前应使用的明暗：System 跟随系统，缺省（无系统上报）走品牌深色。
+pub fn resolve_dark(ctx: &Context, mode: ThemeMode) -> bool {
+    match mode {
         ThemeMode::Light => false,
         ThemeMode::Dark => true,
         ThemeMode::System => match ctx.system_theme() {
@@ -68,7 +68,12 @@ pub fn apply_app_theme(ctx: &Context, mode: ThemeMode) {
             Some(Theme::Dark) => true,
             None => true,
         },
-    };
+    }
+}
+
+pub fn apply_app_theme(ctx: &Context, mode: ThemeMode) {
+    // 解析实际明暗：System 跟随系统，缺省（无系统上报）走品牌深色。
+    let dark = resolve_dark(ctx, mode);
     let theme = if dark { Theme::Dark } else { Theme::Light };
     // 让 egui 自身（弹窗/菜单/输入框）也切到同一主题。
     ctx.set_theme(theme);
@@ -87,7 +92,7 @@ pub mod tokens {
     pub const RADIUS_SMALL: f32 = 10.0;
     pub const RADIUS_MEDIUM: f32 = 14.0;
     pub const RADIUS_LARGE: f32 = 18.0;
-    pub const CONTROL_HEIGHT: f32 = 44.0;
+    pub const CONTROL_HEIGHT: f32 = 36.0;
     pub const ICON_SIZE: f32 = 22.0;
     pub const MIN_TOUCH_TARGET: f32 = 44.0;
 
@@ -122,6 +127,12 @@ pub mod tokens {
     pub const FONT_LABEL_LARGE: f32 = 14.0;
     pub const FONT_LABEL_MEDIUM: f32 = 12.0;
     pub const FONT_LABEL_SMALL: f32 = 11.0;
+    /// Dense settings typography (buttons, tabs, field labels) — intentionally smaller
+    /// than reader/body typography so settings fit comfortably in narrow windows.
+    pub const FONT_SETTINGS_TITLE: f32 = 20.0;
+    pub const FONT_SETTINGS_BODY: f32 = 13.0;
+    pub const FONT_SETTINGS_SMALL: f32 = 11.5;
+    pub const FONT_BUTTON: f32 = 13.0;
 
     // ---- 布局 token（app_shell_contract.dart / library_page.dart / reader_chrome.dart）----
     pub const DESKTOP_BREAKPOINT: f32 = 720.0;
@@ -145,7 +156,7 @@ pub mod tokens {
     pub const READER_INFO_REGION: f32 = 38.0; // readerInfoRegionExtent
     pub const READER_BOTTOM_ITEM_HEIGHT: f32 = 62.0; // 底部操作项 SizedBox(height: 62)
     pub const READER_BOTTOM_ICON: f32 = 21.0; // Icon(icon, size: 21)
-    pub const AA_CONTROL_HEIGHT: f32 = 40.0; // _aaControlHeight
+    pub const AA_CONTROL_HEIGHT: f32 = 32.0; // dense settings segmented controls
     pub const AA_CONTROL_RADIUS: f32 = 12.0; // _aaControlRadius
     pub const AA_SECTION_GAP: f32 = 12.0; // _aaSectionGap
 }
@@ -323,6 +334,10 @@ pub fn apply_material_style(ctx: &Context, theme: Theme) {
 
     // 间距 + 字号阶梯（对齐 Flutter M3 TextTheme 与 AppTokens.controlHeight）。
     ctx.style_mut_of(theme, |style| {
+        // 按钮 / 标签文字一律不可选中：避免按下拖动时进入文本选择状态、抢走点击，
+        // 也避免按钮文字被拖蓝（阅读正文是自绘文字，不受此项影响）。
+        style.interaction.selectable_labels = false;
+        style.interaction.multi_widget_text_select = false;
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(12.0, 8.0);
         style.spacing.interact_size = egui::vec2(tokens::CONTROL_HEIGHT, tokens::CONTROL_HEIGHT);
@@ -357,15 +372,15 @@ pub fn apply_material_style(ctx: &Context, theme: Theme) {
     });
 }
 
-/// 内置 CJK 字体：Noto Sans CJK SC 子集（GB2312 常用字，SIL OFL 1.1）。
+/// 内置中文字体：用户提供的 MiSans Normal（完整 TTF，含常用汉字）。
 ///
 /// 由 `include_bytes!` 编进二进制，Windows / Linux 均可用，**不再依赖系统字体目录**
 /// —— 这修复了 egui 默认字体（Ubuntu-Light + NotoEmoji）不含 CJK 字形、中文显示成
 /// 方块 / 空白的问题（尤其 Windows 上原先的 Linux 系统字体路径全部失效）。
 ///
 /// 路径相对本文件（`crates/app/src/ui/theme.rs`）：
-/// `../../assets/fonts/NotoSansSC-Regular.otf` -> `crates/app/assets/fonts/NotoSansSC-Regular.otf`
-const CJK_FONT: &[u8] = include_bytes!("../../assets/fonts/NotoSansSC-Regular.otf");
+/// `../../assets/fonts/MiSans-Normal.ttf` -> `crates/app/assets/fonts/MiSans-Normal.ttf`
+pub(crate) const CJK_FONT: &[u8] = include_bytes!("../../assets/fonts/MiSans-Normal.ttf");
 
 /// 构造带内置 CJK 字体的 `FontDefinitions`：
 /// - `Proportional` 家族**首位**插入 `cjk`（正文 / 界面优先用中文字体）；
@@ -417,6 +432,47 @@ pub fn user_font_files(data_root: &Path) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+/// 一次字体导入的结果。
+pub struct FontImport {
+    pub name: String,
+    pub missing_common: bool,
+}
+
+/// 校验并安装一个 `.ttf/.otf` 到 `<data_root>/fonts`。
+///
+/// 先用 ab_glyph 解析，损坏文件不会进入字体目录；缺少“出/过”等常见字时保留导入，
+/// 由 `apply_reader_font` 的内置 CJK 字体族负责回退补字。
+pub fn install_font(data_root: &Path, source: &Path) -> Result<FontImport, String> {
+    use ab_glyph::Font as _;
+
+    let name = source
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "字体文件名无效".to_string())?
+        .to_string();
+    let ext = source
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if !matches!(ext.as_deref(), Some("ttf") | Some("otf")) {
+        return Err("只支持 .ttf / .otf 字体文件".to_string());
+    }
+    let bytes = std::fs::read(source).map_err(|e| format!("读取字体失败：{e}"))?;
+    let font = ab_glyph::FontArc::try_from_vec(bytes)
+        .map_err(|e| format!("字体解析失败，未导入：{e}"))?;
+    let missing_common = ['出', '过']
+        .into_iter()
+        .any(|ch| font.glyph_id(ch).0 == 0);
+    let dir = data_root.join("fonts");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建字体目录失败：{e}"))?;
+    let dest = dir.join(&name);
+    std::fs::copy(source, &dest).map_err(|e| format!("导入字体失败：{e}"))?;
+    Ok(FontImport {
+        name,
+        missing_common,
+    })
 }
 
 /// 应用读者字体 `font_id`：在默认字体族首位插入该字体并指向 `<data_root>/fonts/<name>`。

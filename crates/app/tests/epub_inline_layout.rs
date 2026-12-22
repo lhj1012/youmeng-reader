@@ -208,8 +208,8 @@ fn inline_images_sit_between_text_rows() {
     println!("\n===== 布局 dump（整本单页，含图页元素序列）=====");
     for (i, e) in pages_all[0].elements.iter().enumerate() {
         match e {
-            PageElement::TextRow { start, end, height } => println!(
-                "[{i:>3}] TextRow(start={start}, end={end}, h={height:.1})"
+            PageElement::TextRow { start, end, height, indent, heading } => println!(
+                "[{i:>3}] TextRow(start={start}, end={end}, h={height:.1}, indent={indent:.1}, heading={heading})"
             ),
             PageElement::ImageBlock {
                 image_index,
@@ -233,8 +233,8 @@ fn inline_images_sit_between_text_rows() {
     let hi = (first_img_pos + 4).min(pages_all[0].elements.len());
     for i in lo..hi {
         match &pages_all[0].elements[i] {
-            PageElement::TextRow { start, end, height } => println!(
-                "[{i:>3}] TextRow(start={start}, end={end}, h={height:.1})"
+            PageElement::TextRow { start, end, height, indent, heading } => println!(
+                "[{i:>3}] TextRow(start={start}, end={end}, h={height:.1}, indent={indent:.1}, heading={heading})"
             ),
             PageElement::ImageBlock {
                 image_index,

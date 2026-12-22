@@ -9,7 +9,15 @@ use youmeng_core::prefs_ext::{AutoReadPreferences, ReaderCommand, ReaderViewMode
 use youmeng_core::settings::{ReaderPreferences, ThemeMode};
 use youmeng_core::store::Store;
 
-use super::{paging, ReaderSession};
+use super::{font_layout_key, paging, ReaderSession};
+
+#[test]
+fn changing_font_identity_forces_layout_invalidation() {
+    let mut prefs = ReaderPreferences::default();
+    let before = font_layout_key(&prefs);
+    prefs.font_id = Some("ImportedCJK.ttf".to_string());
+    assert_ne!(before, font_layout_key(&prefs));
+}
 
 fn ctx_with_cjk() -> Context {
     let ctx = Context::default();
@@ -58,6 +66,8 @@ fn relayout_after_font_size_change_preserves_offset() {
     // 跳到中间某页，记录其 UTF-16 起始偏移。
     let mid = sess.page_count() / 2;
     sess.page_index = mid;
+    // 统一滚动布局后 current_locator 由滚动偏移换算：把偏移同步到中间页起点。
+    sess.scroll_offset = sess.scroll_y_for_locator(sess.pages[mid].0);
     let old_loc = sess.current_locator();
     assert!(old_loc > 0, "中间页起始偏移应 > 0");
 
@@ -99,7 +109,92 @@ fn forty_five_fields_roundtrip_via_store() {
         assert_eq!(Some(va), obj_b.get(k), "字段 {k} 持久化后不一致");
         equal += 1;
     }
-    assert_eq!(equal, 45);
+        assert_eq!(equal, 45);
+    }
+
+    /// 设置滑条 / 窗口缩放：新排版签名先等待防抖窗口，稳定后才真正重排；
+    /// 等待期间沿用已应用的旧排版参数（渲染不会错位）。
+    #[test]
+    fn debounced_layout_waits_until_settled() {
+        let ctx = ctx_with_cjk();
+        let text = long_text();
+        let mut sess = ReaderSession::new(1, "防抖".to_string(), text, 0);
+        let prefs = ReaderPreferences::default();
+        // 首次排版走时间片渐进：循环模拟真实帧间隔，直到排版完成。
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            sess.ensure_layout_debounced(&ctx, &prefs, 700.0, 520.0);
+            if !sess.pages.is_empty() {
+                break;
+            }
+        }
+        assert!(!sess.pages.is_empty());
+        let applied_size = sess.scroll_cfg.expect("应已应用排版参数").font_size;
+        assert_eq!(applied_size, prefs.font_size);
+        let pages_before = sess.page_count();
+
+        // 改字号：第一次调用只登记待重排，不阻塞当前帧。
+        let mut bigger = prefs.clone();
+        bigger.font_size = 26.0;
+        sess.ensure_layout_debounced(&ctx, &bigger, 700.0, 520.0);
+        assert_eq!(
+            sess.scroll_cfg.unwrap().font_size,
+            applied_size,
+            "防抖窗口内应保持旧排版，不能每帧整书重排"
+        );
+        assert_eq!(sess.page_count(), pages_before);
+
+        // 等待超过 160ms 后再进帧：新签名稳定 → 渐进重排直到应用新字号。
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            sess.ensure_layout_debounced(&ctx, &bigger, 700.0, 520.0);
+            if sess.scroll_cfg.map(|c| c.font_size) == Some(26.0) {
+                break;
+            }
+        }
+        assert_eq!(sess.scroll_cfg.unwrap().font_size, 26.0);
+        assert!(
+            sess.page_count() >= pages_before,
+            "字号变大后页数不应减少：{} → {}",
+            pages_before,
+            sess.page_count()
+        );
+    }
+
+/// 回归：拖动窗口时宽度不断变化，**不能**每次都重启整书整形。
+    /// 旧实现每次宽度变化都会新建渐进任务，导致窗口持续重绘（闪烁）且排版永远完不成。
+#[test]
+fn continuous_width_change_does_not_restart_progressive_layout() {
+        let ctx = ctx_with_cjk();
+        let text = long_text();
+        let mut sess = ReaderSession::new(1, "拖动".to_string(), text, 0);
+        let prefs = ReaderPreferences::default();
+        // 先完成一次排版。
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            sess.ensure_layout_debounced(&ctx, &prefs, 700.0, 520.0);
+            if !sess.pages.is_empty() {
+                break;
+            }
+        }
+        assert!(!sess.pages.is_empty());
+
+        // 模拟拖动：宽度每次都变。观察渐进任务被重建的次数。
+        let mut seen_job_ids = std::collections::HashSet::new();
+        let mut widths = 700.0;
+        for _ in 0..12 {
+            widths += 8.0;
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            sess.ensure_layout_debounced(&ctx, &prefs, widths, 520.0);
+            if let Some(job) = sess.progressive.as_ref() {
+                seen_job_ids.insert(job.flat_sig);
+            }
+        }
+        assert!(
+            seen_job_ids.len() <= 2,
+            "拖动过程中不应反复重启整书整形，实际重启了 {} 次",
+            seen_job_ids.len()
+        );
 }
 
 #[test]

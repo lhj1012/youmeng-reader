@@ -162,9 +162,10 @@ fn write_startup_log() {
 
 /// 判定本次运行是否**显式**要求走硬件 OpenGL（Mesa D3D12 后端）。
 ///
-/// 两种覆盖方式（任一命中即视为「硬件」）：
+/// 三种开启方式（任一命中即视为「硬件」）：
 /// - 命令行参数含 `--hardware`（也不接受 `-h`，避免与 help 冲突）；
 /// - 环境变量 `YOUMENG_GL` 取值为 `d3d12` / `hardware`（大小写不敏感，允许首尾空白）。
+/// - 「窗口与托盘 → 显卡加速」设置项（`performance.hardware_gl`）。
 ///
 /// 除此之外一律默认软件渲染：这是阶段 7 修复的核心——首帧 present 阶段崩溃
 /// 只发生在 D3D12 后端，llvmpipe 不受影响。
@@ -175,8 +176,13 @@ fn wants_hardware_gl() -> bool {
     match std::env::var("YOUMENG_GL") {
         Ok(v) => {
             let v = v.trim().to_ascii_lowercase();
-            v == "d3d12" || v == "hardware"
+            return v == "d3d12" || v == "hardware";
         }
+        Err(_) => {}
+    }
+    let root = youmeng_core::paths::resolve_data_root();
+    match youmeng_core::store::Store::open(root.join("library.db")) {
+        Ok(store) => youmeng_app::performance::hardware_gl_from_store(&store),
         Err(_) => false,
     }
 }
@@ -196,8 +202,10 @@ fn select_gl_backend() {
         // 尊重其显式设置（`--hardware` 只表示「别强制软件」，不强行抢回硬件）。
         let how = if std::env::args().skip(1).any(|a| a == "--hardware") {
             "--hardware"
-        } else {
+        } else if std::env::var("YOUMENG_GL").is_ok() {
             "YOUMENG_GL"
+        } else {
+            "性能设置"
         };
         log_line(&format!("GL backend: d3d12 (hardware, requested via {how})"));
         return;
@@ -214,6 +222,19 @@ fn select_gl_backend() {
     log_line("GL backend: set GALLIUM_DRIVER=llvmpipe LIBGL_ALWAYS_SOFTWARE=1");
 }
 
+/// 读取上次关闭窗口时保存的内尺寸（`app_settings` → `window.size.v1`）。
+///
+/// 必须在 `run_native` 之前调用（窗口一创建就按这个尺寸出现）。
+/// 任何失败（库不存在 / 值损坏）都回落到默认 960×720，不阻塞启动。
+fn load_window_size() -> [f32; 2] {
+    let root = youmeng_core::paths::resolve_data_root();
+    let db = root.join("library.db");
+    match youmeng_core::store::Store::open(&db) {
+        Ok(store) => youmeng_app::window::load(&store),
+        Err(_) => youmeng_app::window::DEFAULT_SIZE,
+    }
+}
+
 fn real_main() -> anyhow::Result<()> {
     install_panic_hook();
     // Windows：注册 SEH 未处理异常过滤器，捕获 panic hook 捕获不到的驱动 / AV 崩溃。
@@ -226,10 +247,17 @@ fn real_main() -> anyhow::Result<()> {
     // 6 个 DLL 完整性清单（重点：libgallium_wgl.dll 才是 Mesa 的真正实现）。
     log_dll_checklist();
 
+    // 上次关闭时的窗口大小（app_settings `window.size.v1`）；无记录用默认 960×720。
+    let start_size = load_window_size();
+    log_line(&format!("window size: start {:.0}x{:.0}", start_size[0], start_size[1]));
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([960.0, 720.0])
-            .with_title("Youmeng Reader (Rust MVP)"),
+            .with_inner_size(start_size)
+            .with_min_inner_size([320.0, 320.0])
+            // 窗口标题栏 / 任务栏按钮（状态栏）图标 = 自定义「柚」图标（同 exe 内嵌 .ico）。
+            .with_icon(youmeng_app::icon::app_icon())
+            .with_title("Youmeng Reader"),
         // 视觉负载：关闭多重采样抗锯齿（multisampling=0）、垂直同步（vsync=false）
         // 与帧缓冲抖动（dithering=false，减少 banding 的同时省一点像素运算）。
         multisampling: 0,
@@ -240,7 +268,7 @@ fn real_main() -> anyhow::Result<()> {
 
     log_line("entering event loop...");
     match eframe::run_native(
-        "Youmeng Reader (Rust MVP)",
+        "Youmeng Reader",
         options,
         Box::new(|cc| Ok(Box::new(YoumengApp::new(cc)))),
     ) {

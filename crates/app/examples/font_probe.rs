@@ -2,11 +2,11 @@
 //! 打印面数 / 字形数，并断言「中 文 设 置」等常用汉字都能取到非 0 glyph 且能生成 outline。
 //!
 //! 运行：`cargo run -p youmeng-app --example font_probe`
-//! 与 app 内 `ui::theme` 使用**同一**字体文件（crates/app/assets/fonts/NotoSansSC-Regular.otf）。
+//! 与 app 内 `ui::theme` 使用**同一**字体文件（crates/app/assets/fonts/MiSans-Normal.ttf）。
 
 use ab_glyph::{point, Font, FontArc, Glyph, PxScale};
 
-const CJK_FONT: &[u8] = include_bytes!("../assets/fonts/NotoSansSC-Regular.otf");
+const CJK_FONT: &[u8] = include_bytes!("../assets/fonts/MiSans-Normal.ttf");
 
 fn main() {
     println!("embedded font bytes = {} (≈ {:.2} MiB)", CJK_FONT.len(), CJK_FONT.len() as f64 / 1048576.0);
@@ -20,7 +20,7 @@ fn main() {
     );
 
     let mut all_ok = true;
-    for ch in ['中', '文', '设', '置', '图', '书', '馆', '你', '好', '字', '体'] {
+    for ch in ['中', '文', '设', '置', '图', '书', '馆', '你', '好', '字', '体', '出', '过'] {
         let gid = font.glyph_id(ch);
         let outline = font.outline_glyph(Glyph {
             id: gid,

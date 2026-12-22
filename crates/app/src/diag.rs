@@ -6,7 +6,9 @@
 //! - 是否进入事件循环、窗口是否真的创建并渲染出第一帧；
 //! - 实际拿到的 OpenGL `GL_VERSION` / `GL_RENDERER`（判断当前是硬件驱动还是 Mesa llvmpipe）。
 //!
-//! 所有行统一前缀 `[<unix_secs>] `，写入 exe 同目录 `youmeng-reader.log`，并同时 eprintln。
+//! 默认不创建任何日志文件：所有行只写 stderr（GUI 进程通常不可见）。
+//! 排障时显式设置 `YOUMENG_LOG_FILE=1`（或使用 debug 构建）才会追加 exe 同目录的
+//! `youmeng-reader.log`。这样正常运行时不会在程序目录自动生成/累积日志。
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -34,17 +36,26 @@ pub fn frames_rendered() -> u64 {
     FRAME_COUNT.load(Ordering::Relaxed)
 }
 
-/// 必须随包放在 exe 同级的 6 个 DLL：
+/// 必须随包放在 exe 同级的 5 个 DLL：
 /// - `opengl32.dll` + `libgallium_wgl.dll`：Mesa 软件 OpenGL（llvmpipe），无 GPU 驱动时也能拿到 GL 4.x；
-/// - `vcruntime140.dll` / `vcruntime140_1.dll` / `msvcp140.dll` / `concrt140.dll`：MuPDF 使用动态 CRT（/MD）所需的 VC++ 运行库。
-pub const REQUIRED_DLLS: [&str; 6] = [
+/// - `vcruntime140.dll` / `vcruntime140_1.dll` / `msvcp140.dll`：MuPDF 使用动态 CRT（/MD）所需的 VC++ 运行库。
+///   `concrt140.dll` 经 dumpbin 验证不被 exe 或其它随包 DLL 导入，已从绿色包移除。
+pub const REQUIRED_DLLS: [&str; 5] = [
     "opengl32.dll",
     "libgallium_wgl.dll",
     "vcruntime140.dll",
     "vcruntime140_1.dll",
     "msvcp140.dll",
-    "concrt140.dll",
 ];
+
+/// 是否显式允许写日志文件。默认 release 不落盘；排障时设置 YOUMENG_LOG_FILE=1。
+pub fn file_logging_enabled() -> bool {
+    cfg!(debug_assertions)
+        || matches!(
+            std::env::var("YOUMENG_LOG_FILE").ok().as_deref(),
+            Some("1") | Some("true") | Some("TRUE")
+        )
+}
 
 /// 计算日志文件路径：优先 exe 同目录的 `youmeng-reader.log`，不可写则退回临时目录。
 pub fn log_file_path() -> PathBuf {
@@ -65,15 +76,17 @@ pub fn log_file_path() -> PathBuf {
     std::env::temp_dir().join("youmeng-reader.log")
 }
 
-/// 追加一行带时间戳的日志（写入 exe 同目录日志文件，并同时 eprintln）。
+/// 追加一行带时间戳的日志。stderr 始终输出；只有显式启用文件日志时才落盘。
 pub fn log_line(msg: &str) {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let path = log_file_path();
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "[{ts}] {msg}");
+    if file_logging_enabled() {
+        let path = log_file_path();
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "[{ts}] {msg}");
+        }
     }
     eprintln!("{msg}");
 }
@@ -89,8 +102,8 @@ pub fn dll_status(name: &str) -> Option<u64> {
     }
 }
 
-/// 逐个检查 6 个 DLL，每个写一行「存在 / 缺失（字节数）」，末尾汇总
-/// `DLL check: N/6 present, missing=[...]`。返回 `(present_count, missing_names)`。
+/// 逐个检查 5 个 DLL，每个输出一行「存在 / 缺失（字节数）」，末尾汇总
+/// `DLL check: N/5 present, missing=[...]`。返回 `(present_count, missing_names)`。
 pub fn log_dll_checklist() -> (usize, Vec<String>) {
     let dir = std::env::current_exe()
         .ok()
@@ -114,6 +127,9 @@ pub fn log_dll_checklist() -> (usize, Vec<String>) {
     }
 
     let missing_str = format!("[{}]", missing.join(", "));
-    log_line(&format!("DLL check: {present}/6 present, missing={missing_str}"));
+    log_line(&format!(
+        "DLL check: {present}/{} present, missing={missing_str}",
+        REQUIRED_DLLS.len()
+    ));
     (present, missing)
 }

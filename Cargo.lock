@@ -4232,7 +4232,7 @@ dependencies = [
 
 [[package]]
 name = "youmeng-app"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -4240,6 +4240,7 @@ dependencies = [
  "egui",
  "image",
  "mupdf",
+ "raw-window-handle",
  "rfd",
  "serde_json",
  "youmeng-core",
@@ -4248,7 +4249,7 @@ dependencies = [
 
 [[package]]
 name = "youmeng-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "dirs 5.0.1",
  "encoding_rs",

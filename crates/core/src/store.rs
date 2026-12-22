@@ -307,21 +307,24 @@ impl Store {
     ) -> Result<i64> {
         let total_chars = content.encode_utf16().count() as i64;
         let ts = now();
-        self.conn.execute(
+        // 一次事务写完 items + documents + progress：三句只落一次盘（原子）。
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO content_items (collection_id, title, author, format, source_path, total_chars, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
             params![collection_id, title, author, format.as_str(), source_path, total_chars, ts],
         )?;
         let item_id = self.conn.last_insert_rowid();
         let sha = sha256_hex(content.as_bytes());
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO content_documents (item_id, content, sha256, created_at) VALUES (?1, ?2, ?3, ?4)",
             params![item_id, content, sha, ts],
         )?;
-        self.conn.execute(
+        tx.execute(
             "INSERT OR IGNORE INTO reading_progress (item_id, locator, percent, updated_at) VALUES (?1, 0, 0, ?2)",
             params![item_id, ts],
         )?;
+        tx.commit()?;
         Ok(item_id)
     }
 
@@ -558,16 +561,21 @@ impl Store {
 
     /// 覆盖写入一本书的目录：`(title, level, locator)` 列表。
     pub fn insert_toc_entries(&self, item_id: i64, entries: &[(String, i64, i64)]) -> Result<()> {
-        self.conn.execute(
+        // 旧实现逐条 execute：每条都是一次自动提交 + fsync。实测 1654 章的书在
+        // 本机要 4.2 秒，全部卡在 UI 线程（导入"卡住"的真凶之一）。包进一个事务。
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "DELETE FROM toc_entries WHERE item_id = ?1",
             params![item_id],
         )?;
-        let mut stmt = self.conn.prepare(
+        let mut stmt = tx.prepare(
             "INSERT INTO toc_entries (item_id, title, level, locator) VALUES (?1, ?2, ?3, ?4)",
         )?;
         for (title, level, locator) in entries {
             stmt.execute(params![item_id, title, level, locator])?;
         }
+        drop(stmt);
+        tx.commit()?;
         Ok(())
     }
 
@@ -618,6 +626,24 @@ impl Store {
         Ok(())
     }
 
+    /// 从书架删除一本书及其阅读数据。书籍文件本身保留在磁盘上，不做外部删除。
+    pub fn delete_book(&self, item_id: i64) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM reader_preferences WHERE item_id = ?1", params![item_id])?;
+        tx.execute(
+            "DELETE FROM app_settings WHERE key IN (?1, ?2)",
+            params![
+                crate::prefs_ext::kv_view_mode(item_id),
+                format!("book.images.{item_id}")
+            ],
+        )?;
+        // content_documents / toc_entries / reading_progress / reader_bookmarks /
+        // reading_history / reading_sessions 由外键 ON DELETE CASCADE 清理。
+        tx.execute("DELETE FROM content_items WHERE id = ?1", params![item_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     // ---------- book images（EPUB 插图资产，按 item 存一条 JSON） ----------
 
     /// 覆盖保存一本书的插图清单（落盘路径 + 正文偏移 + alt）。
@@ -632,6 +658,106 @@ impl Store {
         Ok(self
             .get_app_json::<Vec<crate::book::BookImage>>(&key)?
             .unwrap_or_default())
+    }
+
+    /// One-time repair for EPUB books imported by older builds whose XHTML extractor also
+    /// read `<head><title>` as body text. Removes those duplicate title rows and rebases
+    /// TOC / progress / bookmark / history locators and stored inline-image offsets.
+    pub fn migrate_legacy_epub_head_titles(&self) -> Result<usize> {
+        const KEY: &str = "migration.epub_head_title_v1";
+        if self.get_app_setting(KEY)?.as_deref() == Some("1") {
+            return Ok(0);
+        }
+        let mut docs: Vec<(i64, String)> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT i.id, d.content FROM content_items i JOIN content_documents d ON d.item_id = i.id
+                 WHERE i.format = 'epub' ORDER BY i.id",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            for r in rows {
+                docs.push(r?);
+            }
+        }
+        let mut fixed = 0usize;
+        for (item_id, old_text) in docs {
+            let ranges = crate::import::epub::legacy_head_title_removals(&old_text);
+            if ranges.is_empty() {
+                continue;
+            }
+            let new_text = crate::import::epub::remove_utf16_ranges(&old_text, &ranges);
+            let new_units = new_text.encode_utf16().count().max(1);
+            let toc = self.list_toc_entries(item_id).unwrap_or_default();
+            let marks = self.list_bookmarks(item_id).unwrap_or_default();
+            let progress = self.get_progress(item_id).ok().flatten();
+            let mut history: Vec<(i64, usize)> = Vec::new();
+            if let Ok(mut stmt) = self
+                .conn
+                .prepare("SELECT id, locator FROM reading_history WHERE item_id = ?1")
+            {
+                if let Ok(rows) = stmt.query_map(params![item_id], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?.max(0) as usize))
+                }) {
+                    for row in rows.flatten() {
+                        history.push(row);
+                    }
+                }
+            }
+            let mut images = self.load_book_images(item_id).unwrap_or_default();
+            for img in &mut images {
+                img.text_offset = crate::import::epub::map_utf16_locator(img.text_offset, &ranges);
+            }
+            let ts = now();
+            let sha = sha256_hex(new_text.as_bytes());
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute(
+                "UPDATE content_documents SET content = ?1, sha256 = ?2 WHERE item_id = ?3",
+                params![new_text, sha, item_id],
+            )?;
+            tx.execute(
+                "UPDATE content_items SET total_chars = ?1, updated_at = ?2 WHERE id = ?3",
+                params![new_units as i64, ts, item_id],
+            )?;
+            {
+                let mut stmt = tx.prepare(
+                    "UPDATE toc_entries SET locator = ?1 WHERE item_id = ?2 AND locator = ?3",
+                )?;
+                for (_, _, locator) in &toc {
+                    let new_loc =
+                        crate::import::epub::map_utf16_locator((*locator).max(0) as usize, &ranges);
+                    stmt.execute(params![new_loc as i64, item_id, locator])?;
+                }
+            }
+            for (id, locator, _) in &marks {
+                let new_loc = crate::import::epub::map_utf16_locator(*locator, &ranges);
+                tx.execute(
+                    "UPDATE reader_bookmarks SET locator = ?1 WHERE id = ?2",
+                    params![new_loc as i64, id],
+                )?;
+            }
+            for (id, locator) in history {
+                let new_loc = crate::import::epub::map_utf16_locator(locator, &ranges);
+                tx.execute(
+                    "UPDATE reading_history SET locator = ?1 WHERE id = ?2",
+                    params![new_loc as i64, id],
+                )?;
+            }
+            if let Some((old_loc, _)) = progress {
+                let new_loc = crate::import::epub::map_utf16_locator(old_loc, &ranges);
+                let pct = (new_loc as f64 / new_units as f64 * 100.0).clamp(0.0, 100.0);
+                tx.execute(
+                    "UPDATE reading_progress SET locator = ?1, percent = ?2, updated_at = ?3 WHERE item_id = ?4",
+                    params![new_loc as i64, pct, ts, item_id],
+                )?;
+            }
+            tx.commit()?;
+            if !images.is_empty() {
+                let _ = self.save_book_images(item_id, &images);
+            }
+            fixed += 1;
+        }
+        self.set_app_setting(KEY, "1")?;
+        Ok(fixed)
     }
 }
 
@@ -956,5 +1082,86 @@ mod tests {
         // 覆盖写（去重、清空）。
         store.save_book_images(id, &[]).unwrap();
         assert!(store.load_book_images(id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_book_removes_reading_state_and_book_from_shelf() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.insert_book(None, "待删除", None, None, "正文").unwrap();
+        store.save_book_preferences(id, &ReaderPreferences::default()).unwrap();
+        store.insert_toc_entries(id, &[("第一章".into(), 1, 0)]).unwrap();
+        store.insert_bookmark(id, 0, Some("标记")).unwrap();
+        store.save_view_mode(id, crate::prefs_ext::ReaderViewMode::Scroll).unwrap();
+        store.delete_book(id).unwrap();
+        assert!(store.list_books().unwrap().is_empty());
+        assert_eq!(store.get_book_text(id).unwrap(), None);
+        assert!(store.list_toc_entries(id).unwrap().is_empty());
+        assert!(store.list_bookmarks(id).unwrap().is_empty());
+        assert_eq!(store.load_book_preferences(id).unwrap(), None);
+        assert_eq!(store.load_view_mode(id).unwrap(), crate::prefs_ext::ReaderViewMode::Paged);
+    }
+
+    #[test]
+    fn repairs_legacy_epub_head_titles_and_rebases_locators_once() {
+        use crate::book::BookImage;
+        use crate::import::epub::{legacy_head_title_removals, map_utf16_locator};
+        let store = Store::open_in_memory().unwrap();
+        let old = "封面    \n\u{FFFC}\n\n\n重生1958    \n重生1958\n小鱼吃辣椒\n第一卷 第1章 重生    \n第一卷 第1章 重生\n08年的冬天。";
+        let u16_at = |s: &str| old[..old.find(s).unwrap()].encode_utf16().count();
+        let old_chapter = u16_at("第一卷");
+        let id = store
+            .insert_book_with_format(None, "旧书", None, None, old, crate::book::BookFormat::Epub)
+            .unwrap();
+        store
+            .insert_toc_entries(
+                id,
+                &[
+                    ("重生1958".into(), 0, 0),
+                    ("第一卷 第1章 重生".into(), 1, old_chapter as i64),
+                ],
+            )
+            .unwrap();
+        store.update_progress(id, old_chapter, 50.0).unwrap();
+        let mark = store
+            .insert_bookmark(id, old_chapter, Some("第一卷 第1章 重生"))
+            .unwrap();
+        store
+            .save_book_images(
+                id,
+                &[BookImage {
+                    text_offset: 0,
+                    storage_path: Some("x.png".into()),
+                    alt: "封面".into(),
+                }],
+            )
+            .unwrap();
+        // A normal TXT book must not be touched.
+        let txt = store.insert_book(None, "txt", None, None, "第一行    \n第一行").unwrap();
+
+        assert_eq!(store.migrate_legacy_epub_head_titles().unwrap(), 1);
+        let ranges = legacy_head_title_removals(old);
+        let new = crate::import::epub::remove_utf16_ranges(old, &ranges);
+        assert_eq!(store.get_book_text(id).unwrap().as_deref(), Some(new.as_str()));
+        assert_eq!(store.get_book_text(txt).unwrap().as_deref(), Some("第一行    \n第一行"));
+        let new_units = new.encode_utf16().count();
+        let books = store.list_books().unwrap();
+        let fixed = books.iter().find(|b| b.id == id).unwrap();
+        assert_eq!(fixed.total_chars as usize, new_units);
+        let toc = store.list_toc_entries(id).unwrap();
+        assert_eq!(toc[0], ("重生1958".into(), 0, 0));
+        let new_chapter = map_utf16_locator(old_chapter, &ranges);
+        assert_eq!(toc[1].2 as usize, new_chapter);
+        let new_u16: Vec<u16> = new.encode_utf16().collect();
+        assert_eq!(String::from_utf16(&new_u16[..new_chapter]).unwrap().chars().last(), Some('\n'));
+        assert!(String::from_utf16(&new_u16[new_chapter..]).unwrap().starts_with("第一卷 第1章 重生"));
+        let (loc, pct) = store.get_progress(id).unwrap().unwrap();
+        assert_eq!(loc, new_chapter);
+        assert!((pct - new_chapter as f64 / new_units as f64 * 100.0).abs() < 1e-6);
+        let marks = store.list_bookmarks(id).unwrap();
+        assert_eq!(marks[0].0, mark);
+        assert_eq!(marks[0].1, new_chapter);
+        assert_eq!(store.load_book_images(id).unwrap()[0].text_offset, 0);
+        // Idempotent / runs only once.
+        assert_eq!(store.migrate_legacy_epub_head_titles().unwrap(), 0);
     }
 }

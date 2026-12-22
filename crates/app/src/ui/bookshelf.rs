@@ -22,6 +22,7 @@ pub fn show(
     toast: &mut Option<String>,
     data_root: &Path,
     job: &mut ImportJob,
+    delete_candidate: &mut Option<(i64, String)>,
 ) -> Option<i64> {
     let p = theme::current_palette(ui.ctx());
     let mut open_id = None;
@@ -39,47 +40,44 @@ pub fn show(
         *toast = Some("已取消导入".to_string());
     }
 
-    // 顶部：标题 + 导入操作（Material 按钮）。
+    // 顶部对齐 xaocen `library_page.dart`：Column(crossAxisAlignment.start)
+    // → 标题「本地书库」headlineSmall → 12 → 「导入书籍」FilledButton（带 add 图标）
+    // → Divider → 居中 maxWidth 1120 的 GridView(24,8,24,32)。
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new("书架")
-                .size(tokens::FONT_HEADLINE_SMALL)
-                .strong()
-                .color(p.on_surface),
-        );
-        ui.add_space(12.0);
-        // 单按钮导入：按扩展名自动分流到 TXT / EPUB / PDF；导入期间禁用。
-        let clicked = ui
-            .add_enabled_ui(!job.running, |ui| {
-                widgets::filled_button(ui, &p, "导入书籍").clicked()
-            })
-            .inner;
-        if clicked {
-            start_import(job, toast, data_root);
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                egui::RichText::new(format!("共 {} 本", books.len()))
-                    .size(tokens::FONT_BODY_SMALL)
-                    .color(p.on_surface_variant),
-            );
-        });
-    });
-    ui.add_space(8.0);
-    widgets::divider(ui, &p);
-    ui.add_space(8.0);
-
+    ui.label(
+        egui::RichText::new("本地书库")
+            .size(tokens::FONT_HEADLINE_SMALL)
+            .color(p.on_surface),
+    );
+    ui.add_space(12.0);
     if job.running {
+        // 导入中：按钮替换为进度面板（与 xaocen `_ImportProgressPanel` 一致的位置）。
         import_progress_panel(ui, &p, job);
-        ui.ctx().request_repaint();
+        // 进度面板按 ~30fps 轮询即可：旧实现每帧 request_repaint（不限帧率），
+        // 软件渲染下会在导入期间把 CPU 全部吃满、反过来拖慢导入与交互。
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
+    } else if widgets::filled_button(ui, &p, "＋ 导入书籍").clicked() {
+        // 单按钮导入：按扩展名自动分流到 TXT / EPUB / PDF。
+        start_import(job, toast, data_root);
     }
+    ui.add_space(16.0);
+    widgets::divider(ui, &p);
+    ui.add_space(4.0);
 
     if books.is_empty() {
-        ui.add_space(48.0);
+        // 对齐 xaocen `_LibraryEmptyState`: Padding(24) 内 titleMedium + bodyMedium。
+        ui.add_space(24.0);
         ui.vertical_centered(|ui| {
             ui.label(
-                egui::RichText::new("书架为空，点击「导入书籍」添加第一本书。")
+                egui::RichText::new("书架还是空的")
+                    .size(tokens::FONT_TITLE_MEDIUM)
+                    .strong()
+                    .color(p.on_surface),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("书库为空，点击“导入书籍”开始")
                     .size(tokens::FONT_BODY_MEDIUM)
                     .color(p.on_surface_variant),
             );
@@ -87,17 +85,24 @@ pub fn show(
         return None;
     }
 
-    // 由可用宽度推算列数与卡片宽度（等价 Flutter GridView 的 maxCrossAxisExtent 440）。
+    // GridView.builder(maxCrossAxisExtent: 440, mainAxisExtent: 140,
+    //   crossAxisSpacing/mainAxisSpacing: 14, padding: 24/8/24/32, maxWidth: 1120)
+    // Flutter 的 SliverGridDelegateWithMaxCrossAxisExtent 列数 = ceil(width / (440 + spacing))。
     let avail = ui.available_width();
-    let max_w = tokens::SHELF_MAX_WIDTH
-        .min((avail - tokens::SHELF_PAD_L - tokens::SHELF_PAD_R).max(220.0));
+    let max_w = tokens::SHELF_MAX_WIDTH.min(avail);
     let spacing = tokens::SHELF_GRID_SPACING;
-    let mut cols =
-        ((max_w + spacing) / (tokens::SHELF_GRID_MAX_EXTENT + spacing)).floor() as usize;
-    cols = cols.max(1);
-    let card_w = ((max_w - spacing * (cols as f32 - 1.0)) / cols as f32).max(200.0);
-
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    let cols = ((max_w / (tokens::SHELF_GRID_MAX_EXTENT + spacing)).ceil() as usize).max(1);
+    let card_w = ((max_w - spacing * (cols as f32 - 1.0)) / cols as f32).max(120.0);
+    let x0 = ui.max_rect().left() + ((avail - max_w) * 0.5).max(0.0);
+    let y0 = ui.cursor().top() + 4.0;
+    let h0 = (ui.max_rect().bottom() - y0 - 8.0).max(80.0);
+    let grid_rect = Rect::from_min_size(pos2(x0 + tokens::SHELF_PAD_L * 0.0, y0), vec2(max_w, h0));
+    let mut grid = ui.child_ui(grid_rect, Layout::top_down(Align::LEFT), None);
+    let mut confirm_delete = false;
+    let mut cancel_delete = false;
+    grid.spacing_mut().item_spacing.x = spacing;
+    grid.spacing_mut().item_spacing.y = 0.0;
+    egui::ScrollArea::vertical().show(&mut grid, |ui| {
         let mut idx = 0usize;
         while idx < books.len() {
             ui.horizontal(|ui| {
@@ -106,8 +111,12 @@ pub fn show(
                         break;
                     }
                     let b = &books[idx];
-                    if book_card(ui, &p, b, card_w).clicked() {
+                    let response = book_card(ui, &p, b, card_w);
+                    if response.clicked() {
                         open_id = Some(b.id);
+                    }
+                    if response.secondary_clicked() {
+                        *delete_candidate = Some((b.id, b.title.clone()));
                     }
                     idx += 1;
                 }
@@ -115,6 +124,40 @@ pub fn show(
             ui.add_space(spacing);
         }
     });
+
+    if let Some((id, title)) = delete_candidate.clone() {
+        egui::Window::new("删除书籍")
+            .id(egui::Id::new("shelf_delete_book_confirm"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.label(format!("确定从书架删除《{title}》吗？"));
+                ui.add_space(6.0);
+                ui.label("阅读进度、书签和本书设置也会删除；原始文件保留。");
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if widgets::filled_button(ui, &p, "确认删除").clicked() {
+                        confirm_delete = true;
+                    }
+                    if widgets::outlined_button(ui, &p, "取消").clicked() {
+                        cancel_delete = true;
+                    }
+                });
+            });
+        if confirm_delete {
+            match store.delete_book(id) {
+                Ok(()) => {
+                    books.retain(|b| b.id != id);
+                    *toast = Some("已从书架删除".to_string());
+                }
+                Err(e) => *toast = Some(format!("删除失败：{e}")),
+            }
+            *delete_candidate = None;
+        } else if cancel_delete {
+            *delete_candidate = None;
+        }
+    }
 
     open_id
 }
@@ -252,11 +295,12 @@ fn draw_cover(painter: &egui::Painter, rect: Rect, p: &Palette, title: &str) {
         second.gamma_multiply(0.55),
     );
     let ch = title.chars().next().map(|c| c.to_string()).unwrap_or_default();
+    // xaocen BookCoverPlaceholder: 首字 fontSize 12 / w700 / onPrimary，居中小字。
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
         ch,
-        FontId::proportional(24.0),
+        FontId::proportional(12.0),
         p.on_primary,
     );
 }
@@ -295,17 +339,14 @@ fn finish_import(
             title,
             source,
             text,
-            encoding,
-            char_len,
+            encoding: _encoding,
+            char_len: _char_len,
             toc,
         } => match store.insert_book(None, &title, None, source.as_deref(), &text) {
             Ok(item_id) => {
                 let _ = store.insert_toc_entries(item_id, &toc);
                 *books = store.list_books().unwrap_or_default();
-                *toast = Some(format!(
-                    "已导入《{title}》 编码={encoding} · {char_len} 码元 · {} 章",
-                    toc.len()
-                ));
+                *toast = Some("导入成功".to_string());
             }
             Err(e) => *toast = Some(format!("写入失败: {e}")),
         },
@@ -314,10 +355,10 @@ fn finish_import(
             author,
             source,
             text,
-            char_len,
+            char_len: _char_len,
             chapters,
             images,
-            images_stored,
+            images_stored: _images_stored,
         } => match store.insert_book_with_format(
             None,
             &title,
@@ -330,52 +371,53 @@ fn finish_import(
                 let _ = store.insert_toc_entries(item_id, &chapters);
                 let _ = store.save_book_images(item_id, &images);
                 *books = store.list_books().unwrap_or_default();
-                *toast = Some(format!(
-                    "已导入 EPUB《{title}》 {} 章 · {char_len} 码元 · {images_stored}/{} 图片落盘",
-                    chapters.len(),
-                    images.len()
-                ));
+                *toast = Some("导入成功".to_string());
             }
             Err(e) => *toast = Some(format!("写入失败: {e}")),
         },
         ImportPayload::Pdf {
             title,
             source_path,
-            byte_length,
+            byte_length: _byte_length,
         } => match store.insert_pdf_book(None, &title, None, Some(source_path.as_str())) {
             Ok(_) => {
                 *books = store.list_books().unwrap_or_default();
-                *toast = Some(format!(
-                    "已导入 PDF《{title}》 {byte_length} 字节 · 页数打开时读取"
-                ));
+                *toast = Some("导入成功".to_string());
             }
             Err(e) => *toast = Some(format!("写入失败: {e}")),
         },
     }
 }
 
-/// 导入进度面板：阶段中文名 + 进度条 + 取消。
-fn import_progress_panel(ui: &mut Ui, p: &Palette, job: &mut ImportJob) {
+/// 导入进度面板：阶段中文名 + 进度条 + 取消。返回进度条矩形供响应式测试。
+fn import_progress_panel(ui: &mut Ui, p: &Palette, job: &mut ImportJob) -> egui::Rect {
+    let panel_w = ui.available_width();
+    let mut bar_rect = egui::Rect::ZERO;
     widgets::card(ui, p, |ui| {
+        // 固定为当前可用宽度，长文件名只截断，不把进度面板撑出窗口。
+        ui.set_width(panel_w);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(format!("正在导入：{}", job.source_name))
-                    .size(tokens::FONT_BODY_MEDIUM)
-                    .color(p.on_surface),
-            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if widgets::outlined_button(ui, p, "取消").clicked() {
                     job.request_cancel();
                 }
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("正在导入：{}", job.source_name))
+                            .size(tokens::FONT_BODY_MEDIUM)
+                            .color(p.on_surface),
+                    )
+                    .truncate(),
+                );
             });
         });
         ui.add_space(6.0);
-        ui.add(
+        bar_rect = ui.add(
             egui::ProgressBar::new(job.progress.fraction.clamp(0.0, 1.0))
                 .desired_width(ui.available_width())
                 .text(job.progress.stage.label()),
-        );
+        ).rect;
         ui.add_space(2.0);
         ui.label(
             egui::RichText::new(format!(
@@ -388,4 +430,39 @@ fn import_progress_panel(ui: &mut Ui, p: &Palette, job: &mut ImportJob) {
         );
     });
     ui.add_space(8.0);
+    bar_rect
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_progress_bar_shrinks_with_available_width() {
+        let ctx = egui::Context::default();
+        theme::install_cjk_fonts(&ctx);
+        let mut job = ImportJob::new();
+        job.running = true;
+        job.source_name = "很长很长的书名-用于验证窗口缩小时进度条不会超出屏幕.txt".repeat(4);
+        job.progress.fraction = 0.5;
+        job.progress.stage = ImportStage::Decode;
+        for width in [900.0_f32, 420.0, 240.0] {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut measured = egui::Rect::ZERO;
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let p = theme::current_palette(ctx);
+                    measured = import_progress_panel(ui, &p, &mut job);
+                });
+            });
+            assert!(measured.width() > 0.0);
+            assert!(measured.width() <= width, "进度条超出窗口：{width}");
+        }
+    }
 }

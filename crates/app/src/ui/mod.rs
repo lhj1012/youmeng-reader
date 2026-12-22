@@ -49,24 +49,18 @@ enum MeAction {
 }
 
 /// 布局签名：宽度/高度 + 影响分页的排版参数，任一变化即重排。
-type LayoutSig = (
-    u32,
-    u32,
-    u32,
-    u32,
-    u32,
-    u32,
-    u32,
-    u32,
-    u32,
-    u32,
-    u32,
-    u32,
-);
+type LayoutSig = [u32; 13];
+
+fn font_layout_key(prefs: &ReaderPreferences) -> u32 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    prefs.font_id.hash(&mut h);
+    h.finish() as u32
+}
 
 /// 由排版参数与尺寸构造布局签名（任一变化即触发重排）。
-fn layout_sig(cfg: &PageConfig, width: f32, height: f32, alignment: u32) -> LayoutSig {
-    (
+fn layout_sig(cfg: &PageConfig, width: f32, height: f32, alignment: u32, font_key: u32) -> LayoutSig {
+    [
         width.to_bits(),
         height.to_bits(),
         cfg.font_size.to_bits(),
@@ -79,19 +73,19 @@ fn layout_sig(cfg: &PageConfig, width: f32, height: f32, alignment: u32) -> Layo
         cfg.padding_bottom.to_bits(),
         cfg.letter_spacing.to_bits(),
         alignment,
-    )
+        font_key,
+    ]
 }
 
 /// 一次阅读会话：持有全文、UTF-16 码元缓存、章节目录、当前测量分页与页码。
 pub struct ReaderSession {
     pub book_id: i64,
     pub title: String,
-    pub text: String,
+    /// Canonical text buffer (UTF-16 code units). The old duplicate UTF-8 `text` field
+    /// was removed: it cost ~11 MB for the 3.8M-char novel and was only read by layout/search.
     pub units: Vec<u16>,
     /// 测量分页的 UTF-16 区间 `(start, end)`（首帧渲染时填充）。
     pub pages: Vec<(usize, usize)>,
-    /// 与 `pages` 一一对应的页元素序列（文本行 + 图片块，图片块行内混排）。
-    pub page_layouts: Vec<paging::PageLayout>,
     pub page_index: usize,
     /// 章节目录（来自 `scan_chapters`）。
     pub toc: Vec<ScannedTocEntry>,
@@ -101,6 +95,17 @@ pub struct ReaderSession {
     pub show_toc: bool,
     pub show_bookmarks: bool,
     pub show_search: bool,
+    /// 下次打开目录时，将虚拟化列表滚动到当前章节。
+    pub toc_scroll_pending: bool,
+    /// 字体选择在 Aa 设置卡片内展开（不使用会被遮住的浮动下拉框）。
+    pub font_chooser_open: bool,
+    /// 弹层代数：每次打开弹层 +1，Area Id 拼接它，避免复用上一次的状态
+    /// 导致第二次打开设置等弹层时点击失效。
+    pub modal_epoch: u32,
+    /// 底部「自动」打开 xaocen 式自动阅读中心（自动阅读 / 自动阅读设置）。
+    pub show_auto_hub: bool,
+    /// 自动阅读设置底部弹层（速度 / 翻页间隔 + 开始/暂停/继续/停止）。
+    pub show_auto_settings: bool,
     pub show_controls: bool,
     /// 最近一次用户交互时刻：**仅在自动阅读进行中**用于 2.5 秒后隐藏 chrome
     /// （对齐 xaocen `readerAutomationHideAfter = 2500ms`）；正常阅读永不自动隐藏。
@@ -119,6 +124,8 @@ pub struct ReaderSession {
     pub scroll_pad_top: f32,
     /// 上次把滚动进度写回数据库的时刻（自动阅读连续滚动时节流用）。
     pub last_persist: std::time::Instant,
+    /// 上次持久化时的 locator（位置没变就不重复写库，避免空闲拖动时反复 fsync）。
+    last_persisted_locator: usize,
     /// 上一帧自动阅读是否在推进（用于检测「刚启动 / 刚停止」）。
     pub prev_auto_active: bool,
     /// chrome 当前是否是被自动阅读计时隐藏的（区别于用户手动隐藏）。
@@ -146,28 +153,76 @@ pub struct ReaderSession {
     pub image_textures: HashMap<String, egui::TextureHandle>,
     /// 滚动模式整本的扁平元素序列（行内混排；懒加载视口附近图片）。
     pub scroll_elements: Vec<paging::PageElement>,
+    /// `scroll_elements` 每行的顶边 y（内容坐标，不含 padding；长度 == 元素数）。
+    /// 供渲染虚拟化与 locator ↔ y 换算二分查找（O(log n)）。
+    pub scroll_tops: Vec<f32>,
+    /// 全部滚动元素高度之和（不含 padding）。
+    pub scroll_total_h: f32,
     /// 滚动模式布局签名（prefs/宽度变化即重建）。
     scroll_sig: Option<LayoutSig>,
+    /// 已应用排版参数（字体/字号/行距/字距/边距）。窗口缩放或设置拖动期间新签名会先
+    /// 等 160ms 稳定再重排，这期间继续用旧参数渲染，避免半成品重排导致卡顿/错位。
+    pub scroll_cfg: Option<PageConfig>,
+    /// 已应用排版的内容可用宽度（与 `scroll_cfg`/`scroll_elements` 配套）。
+    pub scroll_usable_w: f32,
+    /// 待重排签名 + 截止时刻（防抖）。
+    pending_layout: Option<(LayoutSig, LayoutSig, std::time::Instant)>,
+    /// 渐进式（时间片）整书重排：宽高变化稳定后不一次性同步重排（大书 1s），
+    /// 而是每帧做一小块，界面保持响应。完成后安装新布局。
+    progressive: Option<ProgressiveLayoutJob>,
+    /// UTF-8 正文快照（懒建一次，供渐进式重排的每片共用；避免每次重排都
+    /// `String::from_utf16_lossy` 一个 11MB 字符串）。
+    text_utf8_cache: Option<std::sync::Arc<String>>,
+}
+
+/// 一次渐进式整书重排的任务状态。
+struct ProgressiveLayoutJob {
+    builder: paging::ProgressiveFlat,
+    flat_sig: LayoutSig,
+    page_sig: LayoutSig,
+    cfg_flat: PageConfig,
+    /// 重排前当前阅读位置（完成后回到同一 locator 所在行）。
+    old_locator: usize,
+    /// 可用高度（分页用）。
+    usable_height: f32,
 }
 
 impl ReaderSession {
+    /// 常规构造：扫描 TXT 章节目录。
     pub fn new(book_id: i64, title: String, text: String, restore_locator: usize) -> Self {
+        let mut sess = Self::new_without_scan(book_id, title, text, restore_locator);
+        let toc = scan_chapters(&sess.text_utf8());
+        sess.chapter_starts = toc.iter().map(|e| e.start_char_offset).collect();
+        sess.toc = toc;
+        sess
+    }
+
+    /// 跳过正则扫描的构造：EPUB 等已持久化目录的书用它，避免打开时重复扫描
+    /// 数百万字（打开卡顿的主要来源之一）。
+    pub fn new_without_scan(
+        book_id: i64,
+        title: String,
+        text: String,
+        restore_locator: usize,
+    ) -> Self {
         let units: Vec<u16> = text.encode_utf16().collect();
-        let toc = scan_chapters(&text);
-        let chapter_starts = toc.iter().map(|e| e.start_char_offset).collect();
         Self {
             book_id,
             title,
-            text,
             units,
             pages: Vec::new(),
             page_index: 0,
-            toc,
-            chapter_starts,
+            toc: Vec::new(),
+            chapter_starts: Vec::new(),
             show_settings: false,
             show_toc: false,
             show_bookmarks: false,
             show_search: false,
+            toc_scroll_pending: false,
+            font_chooser_open: false,
+            modal_epoch: 0,
+            show_auto_hub: false,
+            show_auto_settings: false,
             show_controls: true,
             last_interaction: std::time::Instant::now(),
             search_query: String::new(),
@@ -178,6 +233,7 @@ impl ReaderSession {
             pending_scroll: None,
             scroll_pad_top: 0.0,
             last_persist: std::time::Instant::now(),
+            last_persisted_locator: 0,
             prev_auto_active: false,
             auto_hidden: false,
             last_layout: None,
@@ -196,10 +252,22 @@ impl ReaderSession {
             pdf_textures: HashMap::new(),
             epub_images: Vec::new(),
             image_textures: HashMap::new(),
-            page_layouts: Vec::new(),
             scroll_elements: Vec::new(),
+            scroll_tops: Vec::new(),
+            scroll_total_h: 0.0,
             scroll_sig: None,
+            scroll_cfg: None,
+            scroll_usable_w: 0.0,
+            pending_layout: None,
+            progressive: None,
+            text_utf8_cache: None,
         }
+    }
+
+    /// Reconstruct UTF-8 text only for operations that require it (book search / relayout).
+    /// This is transient: the long-lived session keeps just the UTF-16 buffer.
+    pub fn text_utf8(&self) -> String {
+        String::from_utf16_lossy(&self.units)
     }
 
     /// 构造一个 PDF 阅读会话（`pdf` feature 下可用）。`restore_page` 为 0 基页索引。
@@ -219,7 +287,6 @@ impl ReaderSession {
         Self {
             book_id,
             title,
-            text: String::new(),
             units: Vec::new(),
             pages: Vec::new(),
             page_index,
@@ -229,6 +296,11 @@ impl ReaderSession {
             show_toc: false,
             show_bookmarks: false,
             show_search: false,
+            toc_scroll_pending: false,
+            font_chooser_open: false,
+            modal_epoch: 0,
+            show_auto_hub: false,
+            show_auto_settings: false,
             show_controls: true,
             last_interaction: std::time::Instant::now(),
             search_query: String::new(),
@@ -239,6 +311,7 @@ impl ReaderSession {
             pending_scroll: None,
             scroll_pad_top: 0.0,
             last_persist: std::time::Instant::now(),
+            last_persisted_locator: 0,
             prev_auto_active: false,
             auto_hidden: false,
             last_layout: None,
@@ -251,9 +324,15 @@ impl ReaderSession {
             pdf_textures: HashMap::new(),
             epub_images: Vec::new(),
             image_textures: HashMap::new(),
-            page_layouts: Vec::new(),
             scroll_elements: Vec::new(),
+            scroll_tops: Vec::new(),
+            scroll_total_h: 0.0,
             scroll_sig: None,
+            scroll_cfg: None,
+            scroll_usable_w: 0.0,
+            pending_layout: None,
+            progressive: None,
+            text_utf8_cache: None,
         }
     }
 
@@ -285,6 +364,35 @@ impl ReaderSession {
 
     /// 滚动内容偏移 `y`（像素，含顶部内边距）→ 全文 UTF-16 偏移。
     pub fn locator_for_scroll_y(&self, y: f32) -> usize {
+        let n = self.scroll_elements.len();
+        if n == 0 {
+            return 0;
+        }
+        // 热路径：每帧顶栏 / 进度 / 章节信息都会问「当前位置」。用缓存的
+        // row tops 做二分查找，O(log n) 取代 O(n)（十万行级书差距明显）。
+        if self.scroll_tops.len() == n {
+            let target = y - self.scroll_pad_top;
+            let mut idx = self
+                .scroll_tops
+                .partition_point(|&t| t <= target)
+                .saturating_sub(1);
+            if idx >= n {
+                idx = n - 1;
+            }
+            return match &self.scroll_elements[idx] {
+                paging::PageElement::TextRow { start, .. } => *start,
+                paging::PageElement::ImageBlock { .. } => {
+                    // 与旧线性实现一致：图片块位置返回它之前最近的文本行起点。
+                    for e in self.scroll_elements[..idx].iter().rev() {
+                        if let paging::PageElement::TextRow { start, .. } = e {
+                            return *start;
+                        }
+                    }
+                    0
+                }
+            };
+        }
+        // 兼容手工构造 scroll_elements 的测试 / 兜底路径。
         let mut acc = self.scroll_pad_top;
         let mut last = 0usize;
         for e in &self.scroll_elements {
@@ -305,6 +413,16 @@ impl ReaderSession {
 
     /// 全文 UTF-16 偏移 → 滚动内容偏移（像素）。取首个 `start >= locator` 的文本行顶边。
     pub fn scroll_y_for_locator(&self, locator: usize) -> f32 {
+        if self.scroll_tops.len() == self.scroll_elements.len() {
+            for (i, e) in self.scroll_elements.iter().enumerate() {
+                if let paging::PageElement::TextRow { start, .. } = e {
+                    if *start >= locator {
+                        return self.scroll_pad_top + self.scroll_tops[i];
+                    }
+                }
+            }
+            return self.scroll_pad_top + self.scroll_total_h;
+        }
         let mut acc = self.scroll_pad_top;
         for e in &self.scroll_elements {
             if let paging::PageElement::TextRow { start, .. } = e {
@@ -319,7 +437,11 @@ impl ReaderSession {
 
     /// 滚动内容总高度（像素）。
     pub fn scroll_content_height(&self) -> f32 {
-        self.scroll_elements.iter().map(|e| e.height()).sum::<f32>() + self.scroll_pad_top
+        if self.scroll_tops.len() == self.scroll_elements.len() {
+            self.scroll_pad_top + self.scroll_total_h
+        } else {
+            self.scroll_elements.iter().map(|e| e.height()).sum::<f32>() + self.scroll_pad_top
+        }
     }
 
     /// 翻页（滚动是常态）：跳到相邻「页边界」对应的滚动偏移。
@@ -382,11 +504,14 @@ impl ReaderSession {
         }
     }
 
-    /// 用真实字体测量重排版（GUI 每帧按可用尺寸调用；尺寸/排版参数不变则跳过）。
+    /// 用真实字体测量排版（GUI 每帧按可用尺寸调用；尺寸/排版参数不变则跳过）。
     ///
-    /// 重排后保持「当前阅读位置 `offset` 不变」：旧位置由 `self.current_locator()`
-    /// 给出，重排后定位回该偏移所在页。任何 A 类排版参数变化都会改变 `LayoutSig`
-    /// 从而触发重排。
+    /// 一次 [`paging::layout_document`] 同时产出滚动渲染元素与页边界（旧实现
+    /// 分开跑两遍整书段落测量，打开大书时白白多花一遍排版时间）。
+    /// 仅窗口高度变化时复用已排好的元素，只重新切页（不重新排版文字）。
+    ///
+    /// 重排后保持「当前阅读位置不变」：旧位置由 `self.current_locator()` 给出，
+    /// 重排后定位回该偏移所在页，并把滚动目标设到新布局中对应行。
     pub fn ensure_measured(
         &mut self,
         ctx: &egui::Context,
@@ -397,31 +522,276 @@ impl ReaderSession {
         if width <= 4.0 || height <= 4.0 {
             return;
         }
-        let cfg = PageConfig::from_prefs(prefs, width, height);
         let al = match prefs.text_alignment {
             youmeng_core::settings::TextAlignment::Left => 0u32,
             youmeng_core::settings::TextAlignment::Justify => 1u32,
         };
-        let sig = layout_sig(&cfg, width, height, al);
-        if self.last_layout == Some(sig) {
+        // 行测量/图片尺寸沿用固定 1000 高的虚拟页面（与 stage10 的视觉一致，只受宽/字号/字距影响）。
+        let cfg_flat = PageConfig::from_prefs(prefs, width, 1000.0);
+        let flat_sig = layout_sig(&cfg_flat, width, 1000.0, al, font_layout_key(prefs));
+        let cfg_page = PageConfig::from_prefs(prefs, width, height);
+        let page_sig = layout_sig(&cfg_page, width, height, al, font_layout_key(prefs));
+        let flat_stale = self.scroll_sig != Some(flat_sig);
+        if !flat_stale && self.last_layout == Some(page_sig) {
             return;
         }
-        let old = if self.pages.is_empty() {
+        let had_layout = !self.pages.is_empty();
+        let old = if !had_layout {
             self.pending_restore.unwrap_or(0)
         } else {
             self.current_locator()
         };
-        let specs = self.build_image_specs();
-        self.page_layouts =
-            paging::paginate_measured_blocks(ctx, &self.text, &cfg, &self.chapter_starts, &specs);
-        self.pages = self
-            .page_layouts
-            .iter()
-            .map(|p| (p.start, p.end))
-            .collect();
-        let target = self.pending_restore.take().unwrap_or(old);
+        self.scroll_pad_top = prefs.padding_top.max(0.0);
+        let total_units = self.units.len();
+
+        if flat_stale {
+            let specs = self.build_image_specs();
+            // Temporary UTF-8 view for shaping only; dropped immediately after layout.
+            let text_for_layout = self.text_utf8();
+            let doc = paging::layout_document(
+                ctx,
+                &text_for_layout,
+                &cfg_flat,
+                cfg_page.usable_height(),
+                &self.chapter_starts,
+                &specs,
+            );
+            self.scroll_elements = doc.elements;
+            self.pages = doc.pages;
+            self.rebuild_scroll_metrics();
+            self.scroll_sig = Some(flat_sig);
+        } else {
+            // 只是高度变了：元素不变，按新可用高度重新切页。
+            let image_offsets: Vec<usize> = self
+                .epub_images
+                .iter()
+                .map(|img| img.text_offset.min(total_units))
+                .collect();
+            self.pages = paging::paginate_elements(
+                &self.scroll_elements,
+                total_units,
+                cfg_page.usable_height(),
+                cfg_page.line_px(),
+                &self.chapter_starts,
+                &image_offsets,
+            );
+        }
+
+        let target = if had_layout {
+            old
+        } else {
+            self.pending_restore.take().unwrap_or(old)
+        };
         self.page_index = paging::page_index_for_locator(&self.pages, target);
-        self.last_layout = Some(sig);
+        self.last_layout = Some(page_sig);
+        // 记录已应用的排版参数：防抖等待期间 render_scroll 继续用这套旧参数渲染。
+        self.scroll_cfg = Some(cfg_flat);
+        self.scroll_usable_w = cfg_flat.usable_width();
+        self.pending_layout = None;
+        // 重排后把滚动位置对齐到新布局中同一 locator 所在行（首帧由 restore_locator 覆盖）。
+        if !self.pages.is_empty() {
+            self.pending_scroll = Some(self.scroll_y_for_locator(target));
+        }
+        if flat_stale {
+            // egui's shaping cache held one temporary galley per paragraph during this frame.
+            // They are now unreachable; trim resident pages once the compact row index is ready.
+            crate::memory::trim_working_set();
+        }
+    }
+
+    /// 供阅读页每帧调用：尺寸/排版参数变化时不立刻整书重排，而是等签名稳定
+    /// `LAYOUT_DEBOUNCE` 后再排一次。
+    ///
+    /// - 拖窗口边缘改宽高：过程中只做签名比较（微秒级），停止后重排一次；
+    /// - 拖设置滑条 / 连点 −＋：合并成一次重排；等待期间旧排版保持稳定显示；
+    /// - 首次打开也走时间片渐进（大书不再卡 1–2 秒），正文区先显示"正在排版"。
+    pub fn ensure_layout_debounced(
+        &mut self,
+        ctx: &egui::Context,
+        prefs: &ReaderPreferences,
+        width: f32,
+        height: f32,
+    ) {
+        const LAYOUT_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(160);
+        if width <= 4.0 || height <= 4.0 {
+            return;
+        }
+        let al = match prefs.text_alignment {
+            youmeng_core::settings::TextAlignment::Left => 0u32,
+            youmeng_core::settings::TextAlignment::Justify => 1u32,
+        };
+        let cfg_flat = PageConfig::from_prefs(prefs, width, 1000.0);
+        let flat_sig = layout_sig(&cfg_flat, width, 1000.0, al, font_layout_key(prefs));
+        let cfg_page = PageConfig::from_prefs(prefs, width, height);
+        let page_sig = layout_sig(&cfg_page, width, height, al, font_layout_key(prefs));
+        if self.scroll_sig == Some(flat_sig) && self.last_layout == Some(page_sig) {
+            self.pending_layout = None;
+            self.progressive = None;
+            return;
+        }
+        // 首次排版也走时间片渐进：打开大书不再同步卡住 1–2 秒，
+        // 正文区先显示"正在排版"，排完自动显示并回到恢复位置。
+        // 宽度变化（都包含在 flat_sig 内）需要整书重新整形：大书约 1 秒。
+        // 首次打开（scroll_cfg 还是 None）在下面同步排一次；之后一律走时间片渐进重排，
+        // 每帧最多花 `PROGRESS_BUDGET`，界面保持可响应（不再停顿 1–2 秒）。
+        let needs_flat_relayout = self.scroll_sig != Some(flat_sig);
+        let now = std::time::Instant::now();
+        // 已有渐进任务时：无论防抖是否到期，都继续推进它（同一目标宽度）。
+        let job_running = self.progressive.is_some();
+        match self.pending_layout {
+            Some((pf, pp, deadline)) if pf == flat_sig && pp == page_sig => {
+                if job_running || now >= deadline {
+                    if needs_flat_relayout || job_running {
+                        self.step_progressive_layout(
+                            ctx, prefs, width, height, flat_sig, page_sig, &cfg_flat,
+                        );
+                    } else {
+                        // 只是高度变化：`paginate_elements` ~1ms，同步即可。
+                        self.ensure_measured(ctx, prefs, width, height);
+                    }
+                } else {
+                    ctx.request_repaint_after(deadline.saturating_duration_since(now));
+                }
+            }
+            _ => {
+                // 签名变了（拖动窗口 / 改了设置）：登记新的待重排目标。
+                //
+                // 关键：**不要**在这里丢弃正在进行的渐进任务。每次拖动都会产生
+                // 新的宽度签名，若每次都重启整书整形，窗口会一直重绘（闪烁）。
+                // 这里只推迟防抖截止时间，让正在跑的整形先跑完；停下后再排一次。
+                self.pending_layout = Some((flat_sig, page_sig, now + LAYOUT_DEBOUNCE));
+                ctx.request_repaint_after(LAYOUT_DEBOUNCE);
+            }
+        }
+        // 渐进重排进行中：下一帧继续（16ms ≈ 60fps）。
+        // 不要用 1ms：软件渲染下会以近千 fps 连续重绘，表现为窗口持续闪烁。
+        if self.progressive.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+    }
+
+    /// 渐进式整书重排：启动或推进一帧的时间片。
+    ///
+    /// - 若已有同一 `flat_sig` 的渐进任务 → 继续做一小块；
+    /// - 若没有 → 新建（复用缓存的 UTF-8 正文快照）；
+    /// - 完成后一次性装入 `scroll_elements` / `pages` 并回到同一 locator。
+    #[allow(clippy::too_many_arguments)]
+    fn step_progressive_layout(
+        &mut self,
+        ctx: &egui::Context,
+        prefs: &ReaderPreferences,
+        width: f32,
+        height: f32,
+        flat_sig: LayoutSig,
+        page_sig: LayoutSig,
+        cfg_flat: &PageConfig,
+    ) {
+        /// 一帧最多给重排的时间：约 8ms（60fps 下留足绘制 + 事件时间）。
+        const PROGRESS_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+
+        // 目标宽度与当前任务不一致时（用户还在拖窗口）：
+        // 先把当前整形跑完（它很快，且避免反复重启），完成后再按新宽度重排。
+        let same_job = match self.progressive.as_ref() {
+            Some(j) => j.flat_sig == flat_sig && j.page_sig == page_sig,
+            None => false,
+        };
+        if !same_job {
+            if self.progressive.is_some() {
+                // 继续推进旧任务，不重建。
+                let done = {
+                    let job = self.progressive.as_mut().unwrap();
+                    job.builder.step(ctx, PROGRESS_BUDGET)
+                };
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                if !done {
+                    return;
+                }
+                // 旧任务完成：丢弃它的结果，等下一次防抖到期后按新宽度重排。
+                self.progressive = None;
+                self.scroll_sig = None;
+                return;
+            }
+            crate::diag::log_line("layout: progressive relayout start");
+            // 新任务：先取 / 建 UTF-8 正文快照（Arc 共享给每片，不重复造 11MB 字符串）。
+            let text = match self.text_utf8_cache.as_ref() {
+                Some(t) => std::sync::Arc::clone(t),
+                None => {
+                    let t = std::sync::Arc::new(self.text_utf8());
+                    self.text_utf8_cache = Some(std::sync::Arc::clone(&t));
+                    t
+                }
+            };
+            let specs = self.build_image_specs();
+            let old_locator = if self.pages.is_empty() {
+                self.pending_restore.unwrap_or(0)
+            } else {
+                self.current_locator()
+            };
+            let builder = paging::ProgressiveFlat::new(
+                text,
+                cfg_flat,
+                &self.chapter_starts,
+                &specs,
+            );
+            self.progressive = Some(ProgressiveLayoutJob {
+                builder,
+                flat_sig,
+                page_sig,
+                cfg_flat: *cfg_flat,
+                old_locator,
+                usable_height: PageConfig::from_prefs(prefs, width, height).usable_height(),
+            });
+        }
+
+        let done = {
+            let job = self.progressive.as_mut().unwrap();
+            job.builder.step(ctx, PROGRESS_BUDGET)
+        };
+        // 下一帧继续推进（16ms ≈ 60fps）；避免 1ms 级别的连续重绘造成闪烁。
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        if !done {
+            return;
+        }
+        // 完成：取出 builder 的结果并安装（与 ensure_measured 的 flat 分支同一套后处理）。
+        let Some(job) = self.progressive.take() else {
+            return;
+        };
+        let flat = job.builder.finish();
+
+        // 由 flat 生成页边界（与 layout_document 同一套切页规则）。
+        let doc = paging::partition_flat(flat, self.units.len(), job.usable_height, job.cfg_flat.line_px());
+
+        // 用「此刻」的阅读位置（用户在渐进重排期间可能滚过），而不是任务启动时的位置；
+        // 若此刻算出来是 0（异常），回退到启动时记下的 locator。
+        let cur = self.current_locator();
+        let old_locator = if cur > 0 { cur } else { job.old_locator };
+        self.scroll_elements = doc.elements;
+        self.pages = doc.pages;
+        self.rebuild_scroll_metrics();
+        self.scroll_sig = Some(job.flat_sig);
+        self.last_layout = Some(job.page_sig);
+        self.scroll_cfg = Some(job.cfg_flat);
+        self.scroll_usable_w = job.cfg_flat.usable_width();
+        self.scroll_pad_top = job.cfg_flat.padding_top.max(0.0);
+        self.pending_layout = None;
+        self.page_index = paging::page_index_for_locator(&self.pages, old_locator);
+        if !self.pages.is_empty() {
+            self.pending_scroll = Some(self.scroll_y_for_locator(old_locator));
+        }
+        crate::memory::trim_working_set();
+        crate::diag::log_line("layout: progressive relayout installed");
+    }
+
+    /// 由 `scroll_elements` 重建每行顶边累计表（渲染虚拟化 + locator 二分查找用）。
+    pub fn rebuild_scroll_metrics(&mut self) {
+        self.scroll_tops.clear();
+        self.scroll_tops.reserve(self.scroll_elements.len());
+        let mut acc = 0.0f32;
+        for e in &self.scroll_elements {
+            self.scroll_tops.push(acc);
+            acc += e.height();
+        }
+        self.scroll_total_h = acc;
     }
 
     /// 抽取每张插图的排版输入（图片索引 + 正文偏移 + 原始像素尺寸）。
@@ -445,37 +815,12 @@ impl ReaderSession {
             .collect()
     }
 
-    /// 滚动模式布局：整本扁平元素序列（行内混排），按签名缓存，prefs/宽度变化才重建。
-    pub fn ensure_scroll_layout(
-        &mut self,
-        ctx: &egui::Context,
-        prefs: &ReaderPreferences,
-        width: f32,
-    ) {
-        if width <= 4.0 {
-            return;
-        }
-        let cfg = PageConfig::from_prefs(prefs, width, 1000.0);
-        let al = match prefs.text_alignment {
-            youmeng_core::settings::TextAlignment::Left => 0u32,
-            youmeng_core::settings::TextAlignment::Justify => 1u32,
-        };
-        let sig = layout_sig(&cfg, width, 1000.0, al);
-        if self.scroll_sig == Some(sig) && !self.scroll_elements.is_empty() {
-            return;
-        }
-        let specs = self.build_image_specs();
-        self.scroll_elements =
-            paging::layout_all(ctx, &self.text, &cfg, &self.chapter_starts, &specs);
-        self.scroll_sig = Some(sig);
-    }
-
     /// 取走「打开书籍时待恢复的进度」（一次性）。
     pub fn take_pending_restore(&mut self) -> Option<usize> {
         self.pending_restore.take()
     }
 
-    /// 把待恢复进度换算成一次性滚动目标（需在 `ensure_scroll_layout` 之后调用）。
+    /// 把待恢复进度换算成一次性滚动目标（需在 `ensure_measured` 之后调用）。
     pub fn restore_locator(&mut self, locator: usize) {
         if self.scroll_elements.is_empty() {
             self.pending_restore = Some(locator);
@@ -517,6 +862,7 @@ pub enum SettingsPageTab {
     Theme,
     KeyBindings,
     AutoRead,
+    Window,
 }
 
 pub struct YoumengApp {
@@ -536,12 +882,34 @@ pub struct YoumengApp {
     pub auto_read_prefs: AutoReadPreferences,
     pub auto_read: autorea::AutoRead,
     /// 正在录制按键的命令。
-    pub recording_command: Option<youmeng_core::prefs_ext::ReaderCommand>,
+    pub recording_command: Option<(youmeng_core::prefs_ext::ReaderCommand, bool)>,
     pub settings_page_tab: SettingsPageTab,
     /// 第一帧是否已写日志（`GUI: first frame rendered` + GL 版本），只写一次。
     first_frame_logged: bool,
+    /// 已应用到 egui 的明暗主题。只在真正变化时 set_theme / 重写 Style，
+    /// 避免每帧克隆整份 Style 并触发无谓重绘（软件渲染下这是持续负载）。
+    applied_dark: Option<bool>,
+    /// 当前 toast 文本首次显示的时刻（浮层自动消失用）。
+    toast_since: std::time::Instant,
+    /// 上一次看到的 toast 文本（检测新消息以重置计时）。
+    toast_shown: Option<String>,
+    /// 窗口入口偏好：在状态栏（任务栏）/ 托盘栏显示图标，至少保留一个。
+    pub window_prefs: crate::shell::WindowShellPrefs,
+    /// 性能优先 / 显卡加速偏好（显卡加速下一次启动生效）。
+    pub performance: crate::performance::PerformancePreferences,
+    /// Windows 外壳控制器：任务栏按钮（ITaskbarList）与托盘图标（Shell_NotifyIconW）。
+    shell: crate::shell::ShellController,
     /// 异步导入任务（书架页持有；工作线程 + 进度面板）。
     pub import_job: import_job::ImportJob,
+    /// 书架右键删除确认中的书籍（跨帧保存，直到确认/取消）。
+    pub shelf_delete_candidate: Option<(i64, String)>,
+    /// 窗口大小持久化：从 ViewportInfo.inner_rect 观察尺寸，稳定后写回 KV；
+    /// 退出时 flush 补写最后一次尺寸。
+    window_size: crate::window::WindowSizeTracker,
+    /// 上次写入数据库的窗口尺寸（用于 on_exit 比较）。
+    last_window_size: Option<[f32; 2]>,
+    /// 阅读器最近一次看到的视口内尺寸；变化时显式使旧排版失效。
+    reader_viewport_size: Option<[f32; 2]>,
 }
 
 impl YoumengApp {
@@ -586,6 +954,16 @@ impl YoumengApp {
                 }
             }
         };
+        // Repair legacy EPUB imports that accidentally included XHTML `<head><title>`
+        // as body text (each heading appeared twice). Runs once; locators are rebased.
+        match store.migrate_legacy_epub_head_titles() {
+            Ok(n) if n > 0 => crate::diag::log_line(&format!(
+                "migration: repaired {} EPUB book(s) with duplicate head titles",
+                n
+            )),
+            Ok(_) => {}
+            Err(e) => crate::diag::log_line(&format!("migration: legacy EPUB repair failed: {e}")),
+        }
         // 全局偏好（item_id=0）作为新书的默认模板。
         let prefs = store.load_preferences().unwrap_or_default();
         let shelf_books = store.list_books().unwrap_or_default();
@@ -595,7 +973,12 @@ impl YoumengApp {
         let app_theme = store.load_app_theme().unwrap_or_default();
         let input_bindings = store.load_input_bindings().unwrap_or_default();
         let auto_read_prefs = store.load_auto_read().unwrap_or_default();
+        let window_prefs = crate::shell::load(&store);
+        let performance = crate::performance::load(&store);
+        crate::performance::apply_process_priority(performance.priority_boost);
         theme::apply_app_theme(&cc.egui_ctx, app_theme);
+        let applied_dark = Some(theme::resolve_dark(&cc.egui_ctx, app_theme));
+        let saved_window_size = crate::window::load(&store);
 
         Self {
             store,
@@ -614,8 +997,56 @@ impl YoumengApp {
             recording_command: None,
             settings_page_tab: SettingsPageTab::Theme,
             first_frame_logged: false,
+            applied_dark,
+            toast_since: std::time::Instant::now(),
+            toast_shown: None,
+            window_prefs,
+            performance,
+            shell: crate::shell::ShellController::new(),
             import_job: import_job::ImportJob::new(),
+            shelf_delete_candidate: None,
+            window_size: crate::window::WindowSizeTracker::with_saved(saved_window_size),
+            last_window_size: None,
+            reader_viewport_size: None,
         }
+    }
+
+    /// 视口改变时主动使阅读排版失效，兼容最大化/还原以及某些平台只在下一帧
+    /// 更新 CentralPanel 尺寸的情况。`scroll_cfg` 保留用于渐进期间稳定显示。
+    ///
+    /// 注意：尺寸比较必须带容差。winit 在同一窗口内会给出极小的亚像素抖动
+    /// （例如 960.0 与 960.0001），若按"完全相等"判断，每帧都会判定为尺寸变化，
+    /// 于是每帧取消并重启渐进排版 —— 表现为窗口持续闪烁、CPU 占用高。
+    ///
+    /// 另外：**拖动窗口过程中不丢弃正在进行的渐进任务**，只把"待重排"的截止时间
+    /// 推后。这样一次拖动只会在停下后触发一次重排，而不是每个像素都重启整书整形。
+    fn invalidate_reader_layout_for_viewport(&mut self, size: [f32; 2]) {
+        const EPS: f32 = 0.5;
+        let previous = self.reader_viewport_size;
+        let changed = match previous {
+            None => true,
+            Some(p) => (p[0] - size[0]).abs() > EPS || (p[1] - size[1]).abs() > EPS,
+        };
+        if !changed {
+            return;
+        }
+        self.reader_viewport_size = Some(size);
+        let Some(sess) = self.reader.as_mut() else {
+            return;
+        };
+        if previous.map(|p| (p[0] - size[0]).abs() > EPS).unwrap_or(true) {
+            sess.scroll_sig = None;
+            sess.last_layout = None;
+        } else {
+            sess.last_layout = None;
+        }
+        // 只重置防抖截止时间，不清 progressive：正在跑的整形继续跑完，
+        // 拖动停下后再用新宽度重排一次。
+        sess.pending_layout = None;
+        crate::diag::log_line(&format!(
+            "viewport: {:?} -> {:.0}x{:.0}, invalidate reader layout",
+            previous, size[0], size[1]
+        ));
     }
 
     /// 保存当前偏好：若在阅读中则逐本存，否则存全局模板（item_id=0）。
@@ -628,6 +1059,32 @@ impl YoumengApp {
                 let _ = self.store.save_preferences(&self.prefs);
             }
         }
+    }
+
+    /// 从文件对话框导入 .ttf/.otf：先解析校验，再复制到 `<data>/fonts`，立即选用。
+    fn import_font_file(&mut self) {
+        let Some(src) = rfd::FileDialog::new()
+            .add_filter("字体文件", &["ttf", "otf"])
+            .pick_file()
+        else {
+            return;
+        };
+        let imported = match theme::install_font(&self.data_root, &src) {
+            Ok(v) => v,
+            Err(e) => {
+                self.toast = Some(e);
+                return;
+            }
+        };
+        let name = imported.name;
+        self.available_fonts = theme::user_font_files(&self.data_root);
+        self.prefs.font_id = Some(name.clone());
+        self.persist_prefs();
+        self.toast = Some(if imported.missing_common {
+            format!("已导入 {name}；缺少的中文字形将自动使用内置字体补齐")
+        } else {
+            format!("已导入并启用字体：{name}")
+        });
     }
 
     fn open_book(&mut self, id: i64) {
@@ -670,7 +1127,6 @@ impl YoumengApp {
                     Ok(doc) => {
                         let title = book.title.clone();
                         let sess = ReaderSession::new_pdf(id, title.clone(), doc, restore);
-                        self.toast = Some(format!("已打开 PDF《{title}》"));
                         self.reader = Some(sess);
                         self.screen = Screen::Reader;
                     }
@@ -689,29 +1145,33 @@ impl YoumengApp {
         match self.store.get_book_text(id) {
             Ok(Some(text)) => {
                 let title = book.title.clone();
-                let mut sess = ReaderSession::new(id, title.clone(), text, restore);
+                // 已持久化目录的书（EPUB nav/NCX）跳过正则扫描，避免打开时重复
+                // 扫描数百万字导致卡顿；TXT 仍走正则扫描。
+                let persisted = self.store.list_toc_entries(id).ok().filter(|v| !v.is_empty());
+                let mut sess = if persisted.is_some() {
+                    ReaderSession::new_without_scan(id, title.clone(), text, restore)
+                } else {
+                    ReaderSession::new(id, title.clone(), text, restore)
+                };
                 sess.format = format;
                 sess.view_mode = view_mode;
                 // 若已持久化目录（例如 EPUB 的 nav/NCX），优先使用它覆盖 TXT 正则扫描结果。
-                if let Ok(entries) = self.store.list_toc_entries(id) {
-                    if !entries.is_empty() {
-                        let toc: Vec<ScannedTocEntry> = entries
-                            .into_iter()
-                            .map(|(title, level, loc)| ScannedTocEntry {
-                                title,
-                                start_char_offset: loc.max(0) as usize,
-                                level,
-                            })
-                            .collect();
-                        sess.chapter_starts = toc.iter().map(|e| e.start_char_offset).collect();
-                        sess.toc = toc;
-                    }
+                if let Some(entries) = persisted {
+                    let toc: Vec<ScannedTocEntry> = entries
+                        .into_iter()
+                        .map(|(title, level, loc)| ScannedTocEntry {
+                            title,
+                            start_char_offset: loc.max(0) as usize,
+                            level,
+                        })
+                        .collect();
+                    sess.chapter_starts = toc.iter().map(|e| e.start_char_offset).collect();
+                    sess.toc = toc;
                 }
                 // EPUB 插图清单（落盘资产）随会话加载。
                 if format == BookFormat::Epub {
                     sess.epub_images = self.store.load_book_images(id).unwrap_or_default();
                 }
-                self.toast = Some(format!("已打开《{title}》"));
                 self.reader = Some(sess);
                 self.screen = Screen::Reader;
             }
@@ -775,38 +1235,85 @@ impl eframe::App for YoumengApp {
             }
         }
 
-        // 应用主题即时生效（切换后下一帧即重绘）。
-        theme::apply_app_theme(ctx, self.app_theme);
-
-        // 全局 toast（底部细条，仅有提示时显示，可点「知道了」清除）。
-        if let Some(t) = self.toast.clone() {
-            let p = theme::current_palette(ctx);
-            let mut clear = false;
-            egui::TopBottomPanel::bottom("toast_bar")
-                .frame(egui::Frame::none().fill(p.surface_container).inner_margin(egui::Margin {
-                    left: 16.0,
-                    right: 16.0,
-                    top: 6.0,
-                    bottom: 6.0,
-                }))
-                .show(ctx, |ui| {
-                    let p = theme::current_palette(ui.ctx());
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(t.clone())
-                                .size(theme::tokens::FONT_BODY_SMALL)
-                                .color(p.on_surface_variant),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if widgets::outlined_button(ui, &p, "知道了").clicked() {
-                                clear = true;
-                            }
-                        });
-                    });
-                });
-            if clear {
-                self.toast = None;
+        // Windows 窗口入口：读取主窗口 HWND → 应用任务栏按钮/托盘图标偏好
+        // （值没变时 ShellController 内部直接返回，不重复调系统 API）。
+        #[cfg(windows)]
+        {
+            use raw_window_handle::HasWindowHandle;
+            if let Ok(handle) = frame.window_handle() {
+                if let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    self.shell.apply(win32.hwnd.get(), self.window_prefs);
+                }
             }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = &frame;
+        }
+
+        // 应用主题即时生效：只在明暗实际变化（或首帧）时重写 egui Style。
+        // 旧实现每帧 set_theme + 重建 Visuals/Style，是空闲时的持续无谓开销。
+        let dark = theme::resolve_dark(ctx, self.app_theme);
+        if self.applied_dark != Some(dark) {
+            theme::apply_app_theme(ctx, self.app_theme);
+            self.applied_dark = Some(dark);
+        }
+
+        // 显式监听窗口内尺寸变化；不要仅依赖 render_scroll 的布局签名发现 resize。
+        if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+            self.invalidate_reader_layout_for_viewport([rect.width(), rect.height()]);
+        }
+
+        // 全局 toast：**悬浮浮层**（Area），不占布局、不挤压正文与书架；4 秒自动消失。
+        // 打开书籍不再弹「已打开…」提示；只有错误/导入结果等需要反馈时才出现。
+        if let Some(t) = self.toast.clone() {
+            if self.toast_shown.as_deref() != Some(t.as_str()) {
+                self.toast_shown = Some(t.clone());
+                self.toast_since = std::time::Instant::now();
+            }
+            let elapsed = self.toast_since.elapsed();
+            let ttl = std::time::Duration::from_secs(4);
+            if elapsed >= ttl {
+                self.toast = None;
+                self.toast_shown = None;
+            } else {
+                ctx.request_repaint_after(ttl - elapsed);
+                let mut clear = false;
+                let text = t.clone();
+                egui::Area::new(egui::Id::new("toast_overlay"))
+                    .order(egui::Order::Foreground)
+                    // 浮在阅读器底部 chrome 之上，避免遮住底栏按钮。
+                    .anchor(
+                        egui::Align2::CENTER_BOTTOM,
+                        egui::vec2(0.0, -(theme::tokens::READER_BOTTOM_ITEM_HEIGHT + 34.0)),
+                    )
+                    .interactable(true)
+                    .show(ctx, |ui| {
+                        let p = theme::current_palette(ui.ctx());
+                        egui::Frame::none()
+                            .fill(p.surface_container_high)
+                            .rounding(egui::Rounding::same(12.0))
+                            .inner_margin(egui::Margin::symmetric(16.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(text)
+                                            .size(theme::tokens::FONT_BODY_SMALL)
+                                            .color(p.on_surface_variant),
+                                    );
+                                    if widgets::outlined_button(ui, &p, "知道了").clicked() {
+                                        clear = true;
+                                    }
+                                });
+                            });
+                    });
+                if clear {
+                    self.toast = None;
+                    self.toast_shown = None;
+                }
+            }
+        } else {
+            self.toast_shown = None;
         }
 
         match self.screen {
@@ -824,6 +1331,7 @@ impl eframe::App for YoumengApp {
             }
             Screen::Reader => {
                 let mut go_back = false;
+                let mut import_font = false;
                 let prefs_before = self.prefs.clone();
                 if let Some(sess) = self.reader.as_mut() {
                     let action = reader::show(
@@ -833,7 +1341,7 @@ impl eframe::App for YoumengApp {
                         sess,
                         &mut self.toast,
                         &self.available_fonts,
-                        &self.auto_read_prefs,
+                        &mut self.auto_read_prefs,
                         &mut self.auto_read,
                         &self.input_bindings,
                     );
@@ -854,18 +1362,26 @@ impl eframe::App for YoumengApp {
                             let _ = self.store.save_view_mode(id, mode);
                         }
                         reader::ReaderAction::None => {}
+                        reader::ReaderAction::ImportFont => {
+                            import_font = true;
+                        }
                     }
                 } else {
                     go_back = true;
                 }
                 // 设置变化立即持久化（逐本）。
+                if import_font {
+                    self.import_font_file();
+                }
                 if self.prefs != prefs_before {
                     self.persist_prefs();
                 }
                 if go_back {
+                    crate::power::reset();
                     self.snapshot_global_template();
                     self.reader = None;
                     self.screen = Screen::Shelf;
+                    crate::memory::trim_working_set();
                     self.shelf_books = self.store.list_books().unwrap_or_default();
                 }
             }
@@ -873,6 +1389,33 @@ impl eframe::App for YoumengApp {
 
         if verbose {
             crate::diag::log_line(&format!("frame {frame_no} update end"));
+        }
+
+        // 窗口大小持久化：从 ViewportInfo.inner_rect 取当前内尺寸（逻辑点）。
+        // 尺寸稳定 400ms 后才写 KV（拖动过程中不写库）；exit 时 on_exit 再 flush。
+        let inner = ctx.input(|i| i.viewport().inner_rect);
+        if let Some(r) = inner {
+            let size = [r.width(), r.height()];
+            if let Some(wrote) = self.window_size.observe(size, std::time::Instant::now()) {
+                if self.last_window_size != Some(wrote) {
+                    let _ = self.store.set_app_json(crate::window::KEY_WINDOW_SIZE, &wrote);
+                    self.last_window_size = Some(wrote);
+                }
+            }
+        }
+        // 没写库但因缩放请求重绘时，确保在稳定时刻能醒来写回（定时重绘）。
+        if self.window_size.is_pending() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+    }
+
+    /// 退出前补写窗口大小（eframe 关闭时调用一次）。
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::power::reset();
+        let wrote = self.window_size.flush();
+        if let Some(wrote) = wrote {
+            let _ = self.store.set_app_json(crate::window::KEY_WINDOW_SIZE, &wrote);
+            self.last_window_size = Some(wrote);
         }
     }
 }
@@ -890,33 +1433,51 @@ impl YoumengApp {
                 .frame(egui::Frame::none().fill(p.surface_container).inner_margin(egui::Margin {
                     left: 12.0,
                     right: 12.0,
-                    top: 16.0,
-                    bottom: 16.0,
+                    top: 0.0,
+                    bottom: 0.0,
                 }))
                 .exact_width(theme::tokens::SIDEBAR_WIDTH)
                 .resizable(false)
                 .show(ctx, |ui| {
                     let p = theme::current_palette(ui.ctx());
+                    // 品牌区：40×40 自定义「柚」图标（与 exe / 窗口 / 托盘同一张图），
+                    // 不再用旧的 bookshelf 线框。
+                    ui.add_space(26.0);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("◈").size(26.0).color(p.primary));
-                        ui.add_space(8.0);
+                        ui.add_space(12.0);
+                        let (mark, _) = ui.allocate_exact_size(
+                            egui::vec2(40.0, 40.0),
+                            egui::Sense::hover(),
+                        );
+                        let brand = crate::icon::brand_texture(ui.ctx());
+                        ui.painter().image(
+                            brand.id(),
+                            mark,
+                            egui::Rect::from_min_max(
+                                egui::pos2(0.0, 0.0),
+                                egui::pos2(1.0, 1.0),
+                            ),
+                            egui::Color32::WHITE,
+                        );
+                        ui.add_space(12.0);
                         ui.label(
                             egui::RichText::new("Youmeng Reader")
-                                .size(theme::tokens::FONT_TITLE_SMALL)
-                                .strong()
+                                .size(theme::tokens::FONT_TITLE_MEDIUM)
                                 .color(p.on_surface),
                         );
                     });
-                    ui.add_space(20.0);
-                    if widgets::sidebar_item(ui, &p, "📚", "书架", current == Screen::Shelf).clicked() {
+                    ui.add_space(18.0);
+                    ui.add_space(3.0);
+                    if widgets::sidebar_item(ui, &p, "bookshelf", "书架", current == Screen::Shelf).clicked() {
                         nav_to = Some(Screen::Shelf);
                     }
-                    ui.add_space(4.0);
-                    if widgets::sidebar_item(ui, &p, "👤", "我的", current == Screen::Me).clicked() {
+                    ui.add_space(3.0);
+                    if widgets::sidebar_item(ui, &p, "person", "我的", current == Screen::Me).clicked() {
                         nav_to = Some(Screen::Me);
                     }
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                        ui.add_space(4.0);
+                        ui.add_space(20.0);
+                        ui.add_space(8.0);
                         ui.label(
                             egui::RichText::new("本地阅读")
                                 .size(theme::tokens::FONT_BODY_SMALL)
@@ -936,10 +1497,10 @@ impl YoumengApp {
                     let p = theme::current_palette(ui.ctx());
                     ui.horizontal(|ui| {
                         let w = (ui.available_width() - 8.0) / 2.0;
-                        if shell_bottom_item(ui, &p, w, "📚", "书架", current == Screen::Shelf) {
+                        if shell_bottom_item(ui, &p, w, "bookshelf", "书架", current == Screen::Shelf) {
                             nav_to = Some(Screen::Shelf);
                         }
-                        if shell_bottom_item(ui, &p, w, "👤", "我的", current == Screen::Me) {
+                        if shell_bottom_item(ui, &p, w, "person", "我的", current == Screen::Me) {
                             nav_to = Some(Screen::Me);
                         }
                     });
@@ -967,6 +1528,7 @@ impl YoumengApp {
                             &mut self.toast,
                             &self.data_root,
                             &mut self.import_job,
+                            &mut self.shelf_delete_candidate,
                         );
                     }
                     Screen::Me => {
@@ -1019,16 +1581,18 @@ impl YoumengApp {
                     );
                 });
                 ui.add_space(8.0);
-                let labels = ["应用主题", "按键绑定", "AutoRead"];
+                let labels = ["应用主题", "按键绑定", "AutoRead", "窗口与托盘"];
                 let mut idx = match new_tab {
                     SettingsPageTab::Theme => 0,
                     SettingsPageTab::KeyBindings => 1,
                     SettingsPageTab::AutoRead => 2,
+                    SettingsPageTab::Window => 3,
                 };
                 if widgets::segmented(ui, &p, &labels, &mut idx) {
                     new_tab = match idx {
                         1 => SettingsPageTab::KeyBindings,
                         2 => SettingsPageTab::AutoRead,
+                        3 => SettingsPageTab::Window,
                         _ => SettingsPageTab::Theme,
                     };
                 }
@@ -1042,6 +1606,8 @@ impl YoumengApp {
         let mut theme_changed = false;
         let mut bindings_changed = false;
         let mut auto_read_changed = false;
+        let mut window_changed = false;
+        let mut performance_changed = false;
         let tab = self.settings_page_tab;
         let pad = 20.0;
         egui::CentralPanel::default()
@@ -1068,6 +1634,16 @@ impl YoumengApp {
                         auto_read_changed =
                             app_settings_ui::autoread_page(ui, &mut self.auto_read_prefs);
                     }
+                    SettingsPageTab::Window => {
+                        let (shell_changed, perf_changed) = app_settings_ui::window_shell_page(
+                            ui,
+                            &mut self.window_prefs,
+                            &mut self.performance,
+                            &mut self.toast,
+                        );
+                        window_changed = shell_changed;
+                        performance_changed = perf_changed;
+                    }
                 });
             });
 
@@ -1079,6 +1655,29 @@ impl YoumengApp {
         }
         if auto_read_changed {
             let _ = self.store.save_auto_read(&self.auto_read_prefs);
+        }
+        if window_changed {
+            let _ = self
+                .store
+                .set_app_json(crate::shell::KEY_SHOW_TASKBAR, &self.window_prefs.show_taskbar);
+            let _ = self
+                .store
+                .set_app_json(crate::shell::KEY_SHOW_TRAY, &self.window_prefs.show_tray);
+            // 立即生效（下一帧 update 也会再走一次缓存命中的 apply）。
+            if let Some(hwnd) = self.shell.current_hwnd() {
+                self.shell.apply(hwnd, self.window_prefs);
+            }
+        }
+        if performance_changed {
+            let _ = self.store.set_app_json(
+                crate::performance::KEY_PRIORITY_BOOST,
+                &self.performance.priority_boost,
+            );
+            let _ = self.store.set_app_json(
+                crate::performance::KEY_HARDWARE_GL,
+                &self.performance.hardware_gl,
+            );
+            crate::performance::apply_process_priority(self.performance.priority_boost);
         }
     }
 }
@@ -1099,9 +1698,10 @@ fn shell_bottom_item(
     .inner
 }
 
-/// 「我的」页：Section label + Card 内 ListTile（图标 + 标题 + 副标题 + 右箭头）。
+/// 「我的」页：应用设置入口（本地书库入口已按需求移除，书架从侧栏/底栏进入）。
 fn me_surface(ui: &mut egui::Ui, p: &theme::Palette, books_count: usize) -> MeAction {
     let mut action = MeAction::None;
+    let _ = books_count;
     ui.add_space(8.0);
     ui.label(
         egui::RichText::new("个人阅读信息与应用设置")
@@ -1110,21 +1710,6 @@ fn me_surface(ui: &mut egui::Ui, p: &theme::Palette, books_count: usize) -> MeAc
     );
     ui.add_space(20.0);
 
-    widgets::section_label(ui, p, "阅读信息");
-    if widgets::list_tile(
-        ui,
-        p,
-        "📚",
-        "本地书库",
-        &format!("管理已导入的电子书（当前 {books_count} 本）"),
-        true,
-    )
-    .clicked()
-    {
-        action = MeAction::OpenShelf;
-    }
-
-    ui.add_space(20.0);
     widgets::section_label(ui, p, "应用设置");
     if widgets::list_tile(ui, p, "🎨", "应用主题", "浅色 / 深色 / 跟随系统", true).clicked() {
         action = MeAction::OpenSettings(SettingsPageTab::Theme);
@@ -1138,6 +1723,10 @@ fn me_surface(ui: &mut egui::Ui, p: &theme::Palette, books_count: usize) -> MeAc
     ui.add_space(12.0);
     if widgets::list_tile(ui, p, "⏩", "自动阅读", "滚动速度与分页翻页间隔", true).clicked() {
         action = MeAction::OpenSettings(SettingsPageTab::AutoRead);
+    }
+    ui.add_space(12.0);
+    if widgets::list_tile(ui, p, "▣", "窗口与托盘", "在状态栏 / 托盘栏显示应用图标", true).clicked() {
+        action = MeAction::OpenSettings(SettingsPageTab::Window);
     }
 
     ui.add_space(20.0);

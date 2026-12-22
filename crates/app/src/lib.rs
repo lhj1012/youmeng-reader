@@ -3,8 +3,14 @@
 #![allow(dead_code)]
 
 pub mod diag;
+pub mod icon;
 pub mod image_util;
+pub mod memory;
+pub mod performance;
+pub mod power;
+pub mod shell;
 pub mod ui;
+pub mod window;
 
 #[cfg(feature = "pdf")]
 pub mod pdf;

@@ -107,6 +107,26 @@ impl InputBindings {
             .unwrap_or_else(|| cmd.default_key().to_string())
     }
 
+    /// 某命令的全部绑定键。字符串里以英文逗号分隔，保持旧 JSON 格式兼容。
+    pub fn keys(&self, cmd: ReaderCommand) -> Vec<String> {
+        self.binding(cmd)
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// 追加一个绑定键；已存在时不重复。
+    pub fn add(&mut self, cmd: ReaderCommand, key: impl Into<String>) {
+        let key = key.into();
+        let mut keys = self.keys(cmd);
+        if !keys.iter().any(|k| k == &key) {
+            keys.push(key);
+        }
+        self.bindings.insert(cmd, keys.join(","));
+    }
+
     /// 改绑某命令。
     pub fn set(&mut self, cmd: ReaderCommand, key: impl Into<String>) {
         self.bindings.insert(cmd, key.into());
@@ -218,6 +238,22 @@ mod tests {
         // 恢复默认。
         b.restore_defaults();
         assert_eq!(b.binding(ReaderCommand::NextPage), "ArrowRight");
+    }
+
+    #[test]
+    fn one_command_accepts_multiple_keys_and_keeps_json_compatible() {
+        let mut b = InputBindings::default();
+        b.add(ReaderCommand::NextPage, "L");
+        b.add(ReaderCommand::NextPage, "Space");
+        b.add(ReaderCommand::NextPage, "L");
+        assert_eq!(b.keys(ReaderCommand::NextPage), vec!["ArrowRight", "L", "Space"]);
+        let json = serde_json::to_string(&b).unwrap();
+        let back: InputBindings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.keys(ReaderCommand::NextPage), b.keys(ReaderCommand::NextPage));
+        b.set(ReaderCommand::NextPage, "N");
+        assert_eq!(b.keys(ReaderCommand::NextPage), vec!["N"]);
+        b.set(ReaderCommand::NextPage, "");
+        assert!(b.keys(ReaderCommand::NextPage).is_empty());
     }
 
     #[test]
