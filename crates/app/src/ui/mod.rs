@@ -10,12 +10,15 @@ pub mod app_settings_ui;
 pub mod autorea;
 pub mod bookshelf;
 pub mod import_job;
+pub mod layout_cache;
 pub mod paging;
 pub mod reader;
 pub mod settings_panel;
 pub mod theme;
 pub mod widgets;
 
+#[cfg(test)]
+mod layout_flow_tests;
 #[cfg(test)]
 mod settings_tests;
 #[cfg(test)]
@@ -50,6 +53,14 @@ enum MeAction {
 
 /// 布局签名：宽度/高度 + 影响分页的排版参数，任一变化即重排。
 type LayoutSig = [u32; 13];
+
+/// 缓存根目录（`<data_root>/cache`），只解析一次。
+pub(crate) fn cache_root() -> PathBuf {
+    use std::sync::OnceLock;
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| youmeng_core::paths::resolve_data_root().join("cache"))
+        .clone()
+}
 
 fn font_layout_key(prefs: &ReaderPreferences) -> u32 {
     use std::hash::{Hash, Hasher};
@@ -133,6 +144,9 @@ pub struct ReaderSession {
     last_layout: Option<LayoutSig>,
     /// 打开时待恢复的进度偏移（首个测量分页完成后消费）。
     pending_restore: Option<usize>,
+    /// 「应当显示的阅读位置」。渐进排版期间 `pending_restore` 每帧被阅读页取走又补回，
+    /// 这里单独留一份，用于判断「已排好的部分是否覆盖当前阅读位置」（预览安装条件）。
+    restore_target: usize,
     /// 已应用字体（避免每帧重复 set_fonts）。
     applied_font: Option<String>,
     /// 书籍格式（决定阅读页走文本重排还是 PDF 光栅化）。
@@ -185,6 +199,10 @@ struct ProgressiveLayoutJob {
     old_locator: usize,
     /// 可用高度（分页用）。
     usable_height: f32,
+    /// 是否已经做过「预览安装」（把已排好的部分先显示出来）。
+    preview_installed: bool,
+    /// 磁盘缓存 key（完成安装后据此落盘）。
+    cache_key: u64,
 }
 
 impl ReaderSession {
@@ -242,6 +260,7 @@ impl ReaderSession {
             } else {
                 None
             },
+            restore_target: restore_locator,
             applied_font: None,
             format: BookFormat::Txt,
             pdf_page_count: 0,
@@ -316,6 +335,7 @@ impl ReaderSession {
             auto_hidden: false,
             last_layout: None,
             pending_restore: None,
+            restore_target: 0,
             applied_font: None,
             format: BookFormat::Pdf,
             pdf_page_count: page_count,
@@ -659,8 +679,16 @@ impl ReaderSession {
                 // 关键：**不要**在这里丢弃正在进行的渐进任务。每次拖动都会产生
                 // 新的宽度签名，若每次都重启整书整形，窗口会一直重绘（闪烁）。
                 // 这里只推迟防抖截止时间，让正在跑的整形先跑完；停下后再排一次。
-                self.pending_layout = Some((flat_sig, page_sig, now + LAYOUT_DEBOUNCE));
-                ctx.request_repaint_after(LAYOUT_DEBOUNCE);
+                //
+                // 首次打开（还没有任何已应用的排版）没有「旧排版要保持稳定」的问题，
+                // 直接开排：不让用户白等 160ms 防抖。
+                if self.scroll_sig.is_none() && self.last_layout.is_none() {
+                    self.pending_layout = Some((flat_sig, page_sig, now));
+                    ctx.request_repaint();
+                } else {
+                    self.pending_layout = Some((flat_sig, page_sig, now + LAYOUT_DEBOUNCE));
+                    ctx.request_repaint_after(LAYOUT_DEBOUNCE);
+                }
             }
         }
         // 渐进重排进行中：下一帧继续（16ms ≈ 60fps）。
@@ -686,8 +714,11 @@ impl ReaderSession {
         page_sig: LayoutSig,
         cfg_flat: &PageConfig,
     ) {
-        /// 一帧最多给重排的时间：约 8ms（60fps 下留足绘制 + 事件时间）。
+        /// 一帧最多给重排的时间：约 8ms（留足绘制 + 事件处理）。
         const PROGRESS_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+        /// 两个时间片之间的等待。旧值 16ms 让 8ms 的时间片只占 1/3 的墙钟时间
+        /// （380 万字的书整本排完要 3 秒多）；3ms 让墙钟 ≈ CPU 时间，仍留出绘制余量。
+        const PROGRESS_FRAME_DELAY: std::time::Duration = std::time::Duration::from_millis(3);
 
         // 目标宽度与当前任务不一致时（用户还在拖窗口）：
         // 先把当前整形跑完（它很快，且避免反复重启），完成后再按新宽度重排。
@@ -702,7 +733,7 @@ impl ReaderSession {
                     let job = self.progressive.as_mut().unwrap();
                     job.builder.step(ctx, PROGRESS_BUDGET)
                 };
-                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                ctx.request_repaint_after(PROGRESS_FRAME_DELAY);
                 if !done {
                     return;
                 }
@@ -711,7 +742,6 @@ impl ReaderSession {
                 self.scroll_sig = None;
                 return;
             }
-            crate::diag::log_line("layout: progressive relayout start");
             // 新任务：先取 / 建 UTF-8 正文快照（Arc 共享给每片，不重复造 11MB 字符串）。
             let text = match self.text_utf8_cache.as_ref() {
                 Some(t) => std::sync::Arc::clone(t),
@@ -721,18 +751,40 @@ impl ReaderSession {
                     t
                 }
             };
+
+            // 先用磁盘缓存：同一本书 + 同一排版参数 + 同一窗口尺寸时，直接复用上次的行与分页
+            // （380 万字的书整本整形约 1 秒，缓存命中只要几十毫秒）。
+            let cache_key = layout_cache::key(
+                self.book_id,
+                &flat_sig,
+                &page_sig,
+                self.units.len(),
+                layout_cache::text_fingerprint(&text),
+            );
+            if let Some((elements, pages)) = layout_cache::load_from(&layout_cache::cache_dir(&cache_root()), cache_key)
+            {
+                let old_locator = if self.pages.is_empty() {
+                    self.restore_target
+                } else {
+                    self.current_locator()
+                };
+                self.install_layout(elements, pages, *cfg_flat, old_locator);
+                self.scroll_sig = Some(flat_sig);
+                self.last_layout = Some(page_sig);
+                self.pending_layout = None;
+                crate::diag::log_line(&format!("layout: cache hit at {} ms", crate::diag::ms_since_start()));
+                return;
+            }
+
+            crate::diag::log_line(&format!("layout: progressive relayout start at {} ms", crate::diag::ms_since_start()));
             let specs = self.build_image_specs();
             let old_locator = if self.pages.is_empty() {
-                self.pending_restore.unwrap_or(0)
+                self.restore_target
             } else {
                 self.current_locator()
             };
-            let builder = paging::ProgressiveFlat::new(
-                text,
-                cfg_flat,
-                &self.chapter_starts,
-                &specs,
-            );
+            let builder =
+                paging::ProgressiveFlat::new(text, cfg_flat, &self.chapter_starts, &specs);
             self.progressive = Some(ProgressiveLayoutJob {
                 builder,
                 flat_sig,
@@ -740,6 +792,8 @@ impl ReaderSession {
                 cfg_flat: *cfg_flat,
                 old_locator,
                 usable_height: PageConfig::from_prefs(prefs, width, height).usable_height(),
+                preview_installed: false,
+                cache_key,
             });
         }
 
@@ -747,9 +801,10 @@ impl ReaderSession {
             let job = self.progressive.as_mut().unwrap();
             job.builder.step(ctx, PROGRESS_BUDGET)
         };
-        // 下一帧继续推进（16ms ≈ 60fps）；避免 1ms 级别的连续重绘造成闪烁。
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
         if !done {
+            // 首次打开：已排好的部分先装上，正文立刻可见，不再干等整本排完。
+            self.publish_layout_preview();
+            ctx.request_repaint_after(PROGRESS_FRAME_DELAY);
             return;
         }
         // 完成：取出 builder 的结果并安装（与 ensure_measured 的 flat 分支同一套后处理）。
@@ -759,27 +814,94 @@ impl ReaderSession {
         let flat = job.builder.finish();
 
         // 由 flat 生成页边界（与 layout_document 同一套切页规则）。
-        let doc = paging::partition_flat(flat, self.units.len(), job.usable_height, job.cfg_flat.line_px());
+        let doc = paging::partition_flat(
+            flat,
+            self.units.len(),
+            job.usable_height,
+            job.cfg_flat.line_px(),
+        );
 
         // 用「此刻」的阅读位置（用户在渐进重排期间可能滚过），而不是任务启动时的位置；
         // 若此刻算出来是 0（异常），回退到启动时记下的 locator。
         let cur = self.current_locator();
         let old_locator = if cur > 0 { cur } else { job.old_locator };
-        self.scroll_elements = doc.elements;
-        self.pages = doc.pages;
-        self.rebuild_scroll_metrics();
-        self.scroll_sig = Some(job.flat_sig);
-        self.last_layout = Some(job.page_sig);
-        self.scroll_cfg = Some(job.cfg_flat);
-        self.scroll_usable_w = job.cfg_flat.usable_width();
-        self.scroll_pad_top = job.cfg_flat.padding_top.max(0.0);
+        let cache_key = job.cache_key;
+        let flat_sig = job.flat_sig;
+        let page_sig = job.page_sig;
+        let cfg_flat = job.cfg_flat;
+        let elements = doc.elements;
+        let pages = doc.pages;
+        self.install_layout(elements, pages, cfg_flat, old_locator);
+        self.scroll_sig = Some(flat_sig);
+        self.last_layout = Some(page_sig);
         self.pending_layout = None;
-        self.page_index = paging::page_index_for_locator(&self.pages, old_locator);
-        if !self.pages.is_empty() {
-            self.pending_scroll = Some(self.scroll_y_for_locator(old_locator));
-        }
         crate::memory::trim_working_set();
-        crate::diag::log_line("layout: progressive relayout installed");
+        crate::diag::log_line(&format!("layout: progressive relayout installed at {} ms", crate::diag::ms_since_start()));
+
+        // 排版结果异步落盘，下次打开同一本书直接命中缓存（写盘不能卡帧）。
+        let elements = self.scroll_elements.clone();
+        let pages = self.pages.clone();
+        let dir = layout_cache::cache_dir(&cache_root());
+        std::thread::spawn(move || layout_cache::store_to(&dir, cache_key, &elements, &pages));
+    }
+
+    /// 安装一份排版结果（行元素 + 分页），并把阅读位置落到 `locator`。
+    ///
+    /// 渐进排版的「完成安装」、磁盘缓存命中共用同一套后处理，避免两条路径行为不一致。
+    fn install_layout(
+        &mut self,
+        elements: Vec<paging::PageElement>,
+        pages: Vec<(usize, usize)>,
+        cfg: PageConfig,
+        locator: usize,
+    ) {
+        self.scroll_elements = elements;
+        self.pages = pages;
+        self.rebuild_scroll_metrics();
+        self.scroll_cfg = Some(cfg);
+        self.scroll_usable_w = cfg.usable_width();
+        self.scroll_pad_top = cfg.padding_top.max(0.0);
+        self.page_index = paging::page_index_for_locator(&self.pages, locator);
+        if !self.pages.is_empty() {
+            self.pending_scroll = Some(self.scroll_y_for_locator(locator));
+        }
+    }
+
+    /// 渐进排版期间的「预览安装」：把**已经排好的那一段**装进会话，让正文立刻可见。
+    ///
+    /// 只在两个条件同时满足时做：
+    /// 1. 当前没有任何排版（首次打开；窗口缩放时旧排版还在，不能覆盖）；
+    /// 2. 已排好的行覆盖了应当显示的阅读位置（否则会先显示开头、随后跳到真实位置）。
+    ///
+    /// 预览不写 `scroll_sig`/`last_layout`：整本排完后仍会走「完成安装」。
+    fn publish_layout_preview(&mut self) {
+        let prepared = {
+            let Some(job) = self.progressive.as_ref() else {
+                return;
+            };
+            if job.preview_installed || !self.scroll_elements.is_empty() {
+                return;
+            }
+            let rows = job.builder.rows();
+            let Some(last) = rows.last() else {
+                return;
+            };
+            // 阅读位置在已排好的范围内（或就在开头）才预览。
+            if self.restore_target > 0 && last.end() < self.restore_target {
+                return;
+            }
+            Some((rows.to_vec(), job.usable_height, job.cfg_flat))
+        };
+        let Some((flat, usable_height, cfg_flat)) = prepared else {
+            return;
+        };
+        if let Some(job) = self.progressive.as_mut() {
+            job.preview_installed = true;
+        }
+        let doc = paging::partition_flat(flat, self.units.len(), usable_height, cfg_flat.line_px());
+        let locator = self.restore_target;
+        self.install_layout(doc.elements, doc.pages, cfg_flat, locator);
+        crate::diag::log_line(&format!("layout: preview installed at {} ms ({} rows)", crate::diag::ms_since_start(), self.scroll_elements.len()));
     }
 
     /// 由 `scroll_elements` 重建每行顶边累计表（渲染虚拟化 + locator 二分查找用）。
@@ -822,6 +944,7 @@ impl ReaderSession {
 
     /// 把待恢复进度换算成一次性滚动目标（需在 `ensure_measured` 之后调用）。
     pub fn restore_locator(&mut self, locator: usize) {
+        self.restore_target = locator;
         if self.scroll_elements.is_empty() {
             self.pending_restore = Some(locator);
             return;
@@ -832,6 +955,7 @@ impl ReaderSession {
 
     /// 跳转到指定 UTF-16 偏移所在页。
     pub fn goto_locator(&mut self, locator: usize) {
+        self.restore_target = locator;
         if self.pages.is_empty() {
             self.pending_restore = Some(locator);
             return;
@@ -1155,6 +1279,7 @@ impl YoumengApp {
                 };
                 sess.format = format;
                 sess.view_mode = view_mode;
+                crate::diag::log_line(&format!("mode: {:?} (book opened)", sess.view_mode));
                 // 若已持久化目录（例如 EPUB 的 nav/NCX），优先使用它覆盖 TXT 正则扫描结果。
                 if let Some(entries) = persisted {
                     let toc: Vec<ScannedTocEntry> = entries
@@ -1203,6 +1328,46 @@ impl eframe::App for YoumengApp {
         // YOUMENG_DIAG=1 时按「前 5 帧 + 每 30 帧」采样。崩溃时最后一条 stage 日志
         // 即「崩在第几帧、哪个绘制阶段」；正常退出由 `eframe exited normally (frames=N)` 收尾。
         let frame_no = crate::diag::bump_frame();
+        // 性能采样（YOUMENG_PERF=1）：每 60 帧输出一次实测帧率 / 平均帧耗时 / 字形图集占用。
+        // 用于定位「空闲却在狂刷帧」「图集反复重建」这类 CPU 问题。
+        if crate::diag::perf_logging_enabled() {
+            static PERF: std::sync::Mutex<Option<(std::time::Instant, u64)>> =
+                std::sync::Mutex::new(None);
+            if let Ok(mut g) = PERF.lock() {
+                match *g {
+                    None => *g = Some((std::time::Instant::now(), frame_no)),
+                    Some((t0, n0)) => {
+                        if frame_no - n0 >= 60 {
+                            let now = std::time::Instant::now();
+                            let dt = now.duration_since(t0).as_secs_f32().max(1e-6);
+                            let fps = (frame_no - n0) as f32 / dt;
+                            let [aw, ah] = ctx.fonts(|f| f.font_image_size());
+                            let fill = ctx.fonts(|f| f.font_atlas_fill_ratio());
+                            let mode = self
+                                .reader
+                                .as_ref()
+                                .map(|r| format!("{:?}", r.view_mode))
+                                .unwrap_or_else(|| "-".to_string());
+                            let auto = if self.auto_read.running() {
+                                "running"
+                            } else if self.auto_read.paused {
+                                "paused"
+                            } else if self.auto_read.active {
+                                "active"
+                            } else {
+                                "off"
+                            };
+                            crate::diag::log_line(&format!(
+                                "perf: frame={frame_no} fps={fps:.1} frame_ms={:.2} atlas={aw}x{ah} fill={fill:.3} mode={mode} auto={auto} speed={}",
+                                1000.0 / fps.max(0.001),
+                                self.auto_read_prefs.vertical_speed
+                            ));
+                            *g = Some((now, frame_no));
+                        }
+                    }
+                }
+            }
+        }
         // 逐帧 / 阶段日志默认关闭：每帧写文件是持续的同步 I/O，是明显的卡顿来源。
         // 仅在 debug 构建，或显式设置环境变量 YOUMENG_DIAG=1 时，按「前 5 帧 + 每 30 帧」
         // 采样开启。发布版（release 且未设 YOUMENG_DIAG）不写逐帧日志；

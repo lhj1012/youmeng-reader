@@ -145,6 +145,7 @@ pub struct ImageSpec {
     pub px: Option<(u32, u32)>,
 }
 
+#[derive(Clone)]
 // 内部：未分页的扁平元素（图片块附带 text_offset 便于排序/定位）。
 pub enum Flat {
     Text {
@@ -167,6 +168,14 @@ impl Flat {
     fn start(&self) -> usize {
         match self {
             Flat::Text { start, .. } => *start,
+            Flat::Image { text_offset, .. } => *text_offset,
+        }
+    }
+
+    /// 该行覆盖到的全文 UTF-16 终点（图片块用占位符偏移）。
+    pub(crate) fn end(&self) -> usize {
+        match self {
+            Flat::Text { end, .. } => *end,
             Flat::Image { text_offset, .. } => *text_offset,
         }
     }
@@ -194,25 +203,164 @@ fn image_dims(cfg: &PageConfig, spec: &ImageSpec) -> (f32, f32) {
     }
 }
 
-/// 去除正文中的插图占位符 `\u{FFFC}`，并返回「显示字符边界 -> 段落内 UTF-16 偏移」映射表。
+/// 段落显示文本：去掉插图占位符 `\u{FFFC}`（它不占可见宽度）。
 ///
-/// 返回 `(display, boundary)`：`boundary[i]` 是 display 第 `i` 个字符边界对应的段落内
-/// UTF-16 偏移（已跳过占位符占用的码元）。`boundary.len() == display.chars().count() + 1`。
-fn strip_placeholders(p: &str) -> (String, Vec<usize>) {
-    let mut display = String::with_capacity(p.len());
-    let mut boundary: Vec<usize> = Vec::new();
-    let mut local: usize = 0;
-    for c in p.chars() {
+/// 绝大多数段落没有占位符，此时直接借用原文（`Cow::Borrowed`），
+/// 避免为每段都分配一个 String——大书（3.8M 字 / 10 万段）里这是纯浪费。
+fn para_display(p: &str) -> std::borrow::Cow<'_, str> {
+    if p.contains('\u{FFFC}') {
+        std::borrow::Cow::Owned(p.replace('\u{FFFC}', ""))
+    } else {
+        std::borrow::Cow::Borrowed(p)
+    }
+}
+
+/// 把「display 字符索引」换算成「段落内 UTF-16 偏移」（占位符按 1 个码元计入）。
+///
+/// `wanted` 必须是升序的字符下标（每行两个：起点、终点）。只遍历一遍段落字符，
+/// 只为需要的下标记录偏移——旧实现为每个字符都 push 一个 `usize`（8 字节/字），
+/// 3.8M 字的书仅这一项就是 30MB 的分配与搬运。
+fn boundary_units(para: &str, wanted: &[usize]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(wanted.len());
+    if wanted.is_empty() {
+        return out;
+    }
+    let mut wi = 0usize;
+    let mut disp_chars = 0usize;
+    let mut local = 0usize;
+    while wi < wanted.len() && wanted[wi] == 0 {
+        out.push(0);
+        wi += 1;
+    }
+    for c in para.chars() {
         if c == '\u{FFFC}' {
             local += 1;
             continue;
         }
-        boundary.push(local);
-        display.push(c);
+        disp_chars += 1;
         local += c.len_utf16();
+        while wi < wanted.len() && wanted[wi] == disp_chars {
+            out.push(local);
+            wi += 1;
+        }
+        if wi >= wanted.len() {
+            return out;
+        }
     }
-    boundary.push(local);
-    (display, boundary)
+    // 越界（理论上不会发生）：用段末偏移补齐，保持旧实现的容错语义。
+    while out.len() < wanted.len() {
+        out.push(local);
+    }
+    out
+}
+
+/// 把一段显示文本整形为若干视觉行：返回 `(首字符, 尾字符, 行高)` 列表 + 首行缩进。
+///
+/// 行边界用 **display 字符索引**（不含插图占位符），调用方再用 [`boundary_units`]
+/// 换算成段落内 UTF-16 偏移。`layout_flat` 与 `ProgressiveFlat::shape_one` 共用它，
+/// 保证同步排版与时间片排版产出逐字段一致。
+fn shape_paragraph(
+    ctx: &Context,
+    cfg: &PageConfig,
+    display: &str,
+    is_chapter_start: bool,
+) -> (Vec<(usize, usize, f32)>, f32) {
+    let usable_w = cfg.usable_width();
+    let line_px = cfg.line_px();
+    let para_fmt = if is_chapter_start {
+        cfg.heading_text_format(Color32::WHITE)
+    } else {
+        cfg.text_format(Color32::WHITE)
+    };
+    // 章节标题不套用正文首行缩进，标题始终从正文左边距开始。
+    let indent = if !is_chapter_start && cfg.first_line_indent > 0.0 {
+        cfg.first_line_indent.min((usable_w - cfg.font_size).max(0.0))
+    } else {
+        0.0
+    };
+    let mut shaped: Vec<(usize, usize, f32)> = Vec::new();
+    let mut consumed_chars = 0usize;
+
+    if indent > 0.0 {
+        // 首行按「缩小后的宽度」整形，后面按正常宽度整形。
+        //
+        // 旧实现把**整段**按缩进宽度整形成一遍只为拿首行，然后又把剩下的部分整形一遍：
+        // 长段落等于双倍整形。这里只取一个够长的前缀：按最窄字宽（0.5em）估出首行
+        // 最多能放多少字符，首行没有被窗口截断（rc < 窗口字符数）即说明拿到的就是
+        // 真实首行，结果与整形整段一致。
+        let first_w = (usable_w - indent).max(cfg.font_size);
+        let total_bytes = display.len();
+        let mut window = (((first_w / (cfg.font_size * 0.5)).ceil() as usize) + 8).max(8);
+        loop {
+            let window_end = display
+                .char_indices()
+                .nth(window)
+                .map(|(i, _)| i)
+                .unwrap_or(total_bytes);
+            let truncated = window_end < total_bytes;
+            let window_chars = if truncated {
+                window
+            } else {
+                display.chars().count()
+            };
+            let mut job = LayoutJob::default();
+            job.wrap.max_width = first_w;
+            job.append(&display[..window_end], 0.0, para_fmt.clone());
+            let galley = ctx.fonts(|f| f.layout_job(job));
+            let rc = galley
+                .rows
+                .first()
+                .map(|r| r.char_count_including_newline())
+                .unwrap_or(0);
+            if rc == 0 {
+                break;
+            }
+            if !truncated || rc < window_chars {
+                let mut h = galley.rows[0].height();
+                if h <= 0.0 {
+                    h = line_px;
+                }
+                shaped.push((0, rc, h));
+                consumed_chars = rc;
+                break;
+            }
+            // 首行可能被窗口截断：扩大窗口重试（窗口按 2 倍增长，最多几次）。
+            window = window.saturating_mul(2);
+        }
+    }
+
+    if consumed_chars == 0 {
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = usable_w;
+        job.append(display, 0.0, para_fmt.clone());
+        let galley = ctx.fonts(|f| f.layout_job(job));
+        let mut cursor = 0usize;
+        for row in &galley.rows {
+            let rc = row.char_count_including_newline();
+            let mut h = row.height();
+            if h <= 0.0 {
+                h = line_px;
+            }
+            shaped.push((cursor, cursor + rc, h));
+            cursor += rc;
+        }
+    } else if let Some(byte_idx) = display.char_indices().nth(consumed_chars).map(|(i, _)| i) {
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = usable_w;
+        job.append(&display[byte_idx..], 0.0, para_fmt.clone());
+        let galley = ctx.fonts(|f| f.layout_job(job));
+        let mut cursor = consumed_chars;
+        for row in &galley.rows {
+            let rc = row.char_count_including_newline();
+            let mut h = row.height();
+            if h <= 0.0 {
+                h = line_px;
+            }
+            shaped.push((cursor, cursor + rc, h));
+            cursor += rc;
+        }
+    }
+    (shaped, indent)
 }
 
 /// 生成整本书的扁平元素序列（文本行 + 图片块，图片块按 text_offset 插入到对应文本行之间）。
@@ -227,17 +375,14 @@ fn layout_flat(
     if total_units == 0 {
         return Vec::new();
     }
-    let usable_w = cfg.usable_width();
-    let line_px = cfg.line_px();
 
     let mut rows: Vec<Flat> = Vec::new();
     let mut para_start_units = 0usize;
     let para_total = text.split('\n').count();
 
     for (para_index, p) in text.split('\n').enumerate() {
-        let _ = para_index;
         let para_len_units = p.encode_utf16().count();
-        let (display, boundary) = strip_placeholders(p);
+        let display = para_display(p);
 
         if display.is_empty() {
             // 空段落 / 纯占位符段落：不产生可见文本行。
@@ -248,91 +393,23 @@ fn layout_flat(
         // chapter_starts are sorted: binary search for chapter-start paragraphs.
         // Those paragraphs are headings (EPUB h1/h2/nav anchors or TXT scanned chapter lines).
         let is_chapter_start = chapter_starts.binary_search(&para_start_units).is_ok();
-        let para_fmt = if is_chapter_start {
-            cfg.heading_text_format(Color32::WHITE)
-        } else {
-            cfg.text_format(Color32::WHITE)
-        };
+        let (shaped, indent) = shape_paragraph(ctx, cfg, &display, is_chapter_start);
 
-        // first_line_indent (px). Shape the first visual row at the reduced width,
-        // then shape the remainder of the paragraph at the normal width. This keeps
-        // measurement, wrapping and rendering consistent for every paragraph.
-        let total_chars = display.chars().count();
-        // 章节标题不套用正文首行缩进，标题始终从正文左边距开始。
-        let indent = if !is_chapter_start && cfg.first_line_indent > 0.0 {
-            cfg.first_line_indent.min((usable_w - cfg.font_size).max(0.0))
-        } else {
-            0.0
-        };
-        let mut shaped: Vec<(usize, usize, f32)> = Vec::new();
-        let mut consumed_chars = 0usize;
-        if indent > 0.0 {
-            let first_w = (usable_w - indent).max(cfg.font_size);
-            let mut job = LayoutJob::default();
-            job.wrap.max_width = first_w;
-            job.append(&display, 0.0, para_fmt.clone());
-            let galley = ctx.fonts(|f| f.layout_job(job));
-            if let Some(row) = galley.rows.first() {
-                let rc = row.char_count_including_newline().min(total_chars);
-                if rc > 0 {
-                    let mut h = row.height();
-                    if h <= 0.0 {
-                        h = line_px;
-                    }
-                    shaped.push((0, rc, h));
-                    consumed_chars = rc;
-                }
-            }
+        let mut wanted: Vec<usize> = Vec::with_capacity(shaped.len() * 2);
+        for &(start_char, end_char, _) in &shaped {
+            wanted.push(start_char);
+            wanted.push(end_char);
         }
-        if consumed_chars == 0 {
-            let mut job = LayoutJob::default();
-            job.wrap.max_width = usable_w;
-            job.append(&display, 0.0, para_fmt.clone());
-            let galley = ctx.fonts(|f| f.layout_job(job));
-            let mut cursor = 0usize;
-            for row in &galley.rows {
-                let rc = row.char_count_including_newline();
-                let mut h = row.height();
-                if h <= 0.0 {
-                    h = line_px;
-                }
-                shaped.push((cursor, cursor + rc, h));
-                cursor += rc;
-            }
-        } else if consumed_chars < total_chars {
-            let byte_idx = display
-                .char_indices()
-                .nth(consumed_chars)
-                .map(|(i, _)| i)
-                .unwrap_or(display.len());
-            let mut job = LayoutJob::default();
-            job.wrap.max_width = usable_w;
-            job.append(&display[byte_idx..], 0.0, para_fmt.clone());
-            let galley = ctx.fonts(|f| f.layout_job(job));
-            let mut cursor = consumed_chars;
-            for row in &galley.rows {
-                let rc = row.char_count_including_newline();
-                let mut h = row.height();
-                if h <= 0.0 {
-                    h = line_px;
-                }
-                shaped.push((cursor, cursor + rc, h));
-                cursor += rc;
-            }
-        }
-
-        for (row_index, (start_char, end_char, row_h)) in shaped.into_iter().enumerate() {
-            let start_u = boundary
-                .get(start_char)
+        let units_of = boundary_units(p, &wanted);
+        for (row_index, &(_, _, row_h)) in shaped.iter().enumerate() {
+            let start_u = units_of.get(row_index * 2).copied().unwrap_or(para_len_units);
+            let end_u = units_of
+                .get(row_index * 2 + 1)
                 .copied()
                 .unwrap_or(para_len_units);
-            let end_u = boundary.get(end_char).copied().unwrap_or(para_len_units);
-            let global_start = para_start_units + start_u;
-            let global_end = para_start_units + end_u;
-
             rows.push(Flat::Text {
-                start: global_start,
-                end: global_end,
+                start: para_start_units + start_u,
+                end: para_start_units + end_u,
                 height: row_h,
                 chapter_start: row_index == 0 && is_chapter_start,
                 indent: if row_index == 0 { indent } else { 0.0 },
@@ -350,33 +427,36 @@ fn layout_flat(
         para_start_units += para_len_units + 1;
     }
 
-    // 插入图片块：找到第一处 `start >= text_offset` 的文本行，图片插在其前，
-    // 即位于「上一段文本行之后、下一段文本行之前」（图片在正文中间，而不是末尾）。
-    if !images.is_empty() {
-        let mut specs: Vec<&ImageSpec> = images.iter().collect();
-        specs.sort_by_key(|s| s.text_offset);
-        for spec in specs {
-            let (w, h) = image_dims(cfg, spec);
-            let mut pos = rows.len();
-            for (i, r) in rows.iter().enumerate() {
-                if r.start() >= spec.text_offset {
-                    pos = i;
-                    break;
-                }
-            }
-            rows.insert(
-                pos,
-                Flat::Image {
-                    image_index: spec.index,
-                    width: w,
-                    height: h,
-                    text_offset: spec.text_offset,
-                },
-            );
-        }
-    }
-
+    insert_image_rows(&mut rows, cfg, images);
     rows
+}
+
+/// 把图片块按 `text_offset` 插入文本行之间（图片在正文中间，而不是末尾）。
+fn insert_image_rows(rows: &mut Vec<Flat>, cfg: &PageConfig, images: &[ImageSpec]) {
+    if images.is_empty() {
+        return;
+    }
+    let mut specs: Vec<&ImageSpec> = images.iter().collect();
+    specs.sort_by_key(|s| s.text_offset);
+    for spec in specs {
+        let (w, h) = image_dims(cfg, spec);
+        let mut pos = rows.len();
+        for (i, r) in rows.iter().enumerate() {
+            if r.start() >= spec.text_offset {
+                pos = i;
+                break;
+            }
+        }
+        rows.insert(
+            pos,
+            Flat::Image {
+                image_index: spec.index,
+                width: w,
+                height: h,
+                text_offset: spec.text_offset,
+            },
+        );
+    }
 }
 
 /// 渐进式（时间片）整书排版：把 `layout_flat` 的工作拆成可以每帧做一小块的步骤。
@@ -442,6 +522,11 @@ impl ProgressiveFlat {
         self.done
     }
 
+    /// 已经排好的行（渐进排版期间可用于「先显示已排好的一段」）。
+    pub fn rows(&self) -> &[Flat] {
+        &self.rows
+    }
+
     /// 处理一段（或直到超出 `budget`）。返回是否已经全部完成。
     pub fn step(&mut self, ctx: &Context, budget: std::time::Duration) -> bool {
         if self.done {
@@ -463,9 +548,9 @@ impl ProgressiveFlat {
             let has_newline = p_end < text.len();
             let para_len_units = p.encode_utf16().count();
 
-            let (display, boundary) = strip_placeholders(p);
+            let display = para_display(p);
             if !display.is_empty() {
-                self.shape_one(ctx, p, &display, &boundary, para_index, para_len_units);
+                self.shape_one(ctx, p, &display, para_len_units);
             }
             // 段间距（与 layout_flat 相同：最后一段不加）。
             if para_index + 1 < self.para_total && self.cfg.paragraph_spacing > 0.0 {
@@ -491,93 +576,24 @@ impl ProgressiveFlat {
         self.done
     }
 
-    /// 把一段（已经 strip 过的 display）整形为若干 TextRow 行并追加。
-    fn shape_one(
-        &mut self,
-        ctx: &Context,
-        _para: &str,
-        display: &str,
-        boundary: &[usize],
-        para_index: usize,
-        para_len_units: usize,
-    ) {
-        let _ = para_index;
+    /// 把一段（已经去掉占位符的 display）整形为若干 TextRow 行并追加。
+    fn shape_one(&mut self, ctx: &Context, para: &str, display: &str, para_len_units: usize) {
         let cfg = &self.cfg;
         let para_start_units = self.para_start_units;
-        let usable_w = cfg.usable_width();
-        let line_px = cfg.line_px();
         let is_chapter_start = self.chapter_starts.binary_search(&para_start_units).is_ok();
-        let para_fmt = if is_chapter_start {
-            cfg.heading_text_format(Color32::WHITE)
-        } else {
-            cfg.text_format(Color32::WHITE)
-        };
-        let total_chars = display.chars().count();
-        // 渐进重排与同步排版一致：章节标题不做首行缩进。
-        let indent = if !is_chapter_start && cfg.first_line_indent > 0.0 {
-            cfg.first_line_indent.min((usable_w - cfg.font_size).max(0.0))
-        } else {
-            0.0
-        };
-        let mut shaped: Vec<(usize, usize, f32)> = Vec::new();
-        let mut consumed_chars = 0usize;
-        if indent > 0.0 {
-            let first_w = (usable_w - indent).max(cfg.font_size);
-            let mut job = LayoutJob::default();
-            job.wrap.max_width = first_w;
-            job.append(display, 0.0, para_fmt.clone());
-            let galley = ctx.fonts(|f| f.layout_job(job));
-            if let Some(row) = galley.rows.first() {
-                let rc = row.char_count_including_newline().min(total_chars);
-                if rc > 0 {
-                    let mut h = row.height();
-                    if h <= 0.0 {
-                        h = line_px;
-                    }
-                    shaped.push((0, rc, h));
-                    consumed_chars = rc;
-                }
-            }
+        let (shaped, indent) = shape_paragraph(ctx, cfg, display, is_chapter_start);
+        let mut wanted: Vec<usize> = Vec::with_capacity(shaped.len() * 2);
+        for &(start_char, end_char, _) in &shaped {
+            wanted.push(start_char);
+            wanted.push(end_char);
         }
-        if consumed_chars == 0 {
-            let mut job = LayoutJob::default();
-            job.wrap.max_width = usable_w;
-            job.append(display, 0.0, para_fmt.clone());
-            let galley = ctx.fonts(|f| f.layout_job(job));
-            let mut cursor = 0usize;
-            for row in &galley.rows {
-                let rc = row.char_count_including_newline();
-                let mut h = row.height();
-                if h <= 0.0 {
-                    h = line_px;
-                }
-                shaped.push((cursor, cursor + rc, h));
-                cursor += rc;
-            }
-        } else if consumed_chars < total_chars {
-            let byte_idx = display
-                .char_indices()
-                .nth(consumed_chars)
-                .map(|(i, _)| i)
-                .unwrap_or(display.len());
-            let mut job = LayoutJob::default();
-            job.wrap.max_width = usable_w;
-            job.append(&display[byte_idx..], 0.0, para_fmt.clone());
-            let galley = ctx.fonts(|f| f.layout_job(job));
-            let mut cursor = consumed_chars;
-            for row in &galley.rows {
-                let rc = row.char_count_including_newline();
-                let mut h = row.height();
-                if h <= 0.0 {
-                    h = line_px;
-                }
-                shaped.push((cursor, cursor + rc, h));
-                cursor += rc;
-            }
-        }
-        for (row_index, (start_char, end_char, row_h)) in shaped.into_iter().enumerate() {
-            let start_u = boundary.get(start_char).copied().unwrap_or(para_len_units);
-            let end_u = boundary.get(end_char).copied().unwrap_or(para_len_units);
+        let units_of = boundary_units(para, &wanted);
+        for (row_index, &(_, _, row_h)) in shaped.iter().enumerate() {
+            let start_u = units_of.get(row_index * 2).copied().unwrap_or(para_len_units);
+            let end_u = units_of
+                .get(row_index * 2 + 1)
+                .copied()
+                .unwrap_or(para_len_units);
             self.rows.push(Flat::Text {
                 start: para_start_units + start_u,
                 end: para_start_units + end_u,
@@ -590,31 +606,8 @@ impl ProgressiveFlat {
     }
 
     fn insert_images(&mut self) {
-        if self.images.is_empty() {
-            return;
-        }
-        let cfg = &self.cfg;
-        let mut specs: Vec<&ImageSpec> = self.images.iter().collect();
-        specs.sort_by_key(|s| s.text_offset);
-        for spec in specs {
-            let (w, h) = image_dims(cfg, spec);
-            let mut pos = self.rows.len();
-            for (i, r) in self.rows.iter().enumerate() {
-                if r.start() >= spec.text_offset {
-                    pos = i;
-                    break;
-                }
-            }
-            self.rows.insert(
-                pos,
-                Flat::Image {
-                    image_index: spec.index,
-                    width: w,
-                    height: h,
-                    text_offset: spec.text_offset,
-                },
-            );
-        }
+        let cfg = self.cfg;
+        insert_image_rows(&mut self.rows, &cfg, &self.images);
     }
 
     /// 全排完后的结果（与 `layout_flat` 的返回值逐字段一致）。

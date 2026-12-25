@@ -332,6 +332,7 @@ pub fn show(
                         ReaderViewMode::Paged => ReaderViewMode::Scroll,
                         ReaderViewMode::Scroll => ReaderViewMode::Paged,
                     };
+                    crate::diag::log_line(&format!("mode: {:?} (toggled)", sess.view_mode));
                     auto_read.reset();
                     sess.last_interaction = Instant::now();
                     ctx.request_repaint();
@@ -700,9 +701,12 @@ pub fn show(
         }
     }
     if auto_read.running() {
-        // 60fps 帧节奏：不要无限制 request_repaint 把 CPU 吃满；tick_scroll 按真实
-        // dt 计算位移，限速不改变阅读速度，同时减少小幅抖动。
-        ctx.request_repaint_after(Duration::from_micros(16_667));
+        // 按需帧节奏（旧实现固定 60fps，即使定时翻页中间画面完全不动也要整窗重绘，
+        // 软件渲染下 CPU 直接打满）：
+        // - 定时翻页：只等到翻页时刻；
+        // - 连续滚动：等到「够移动 1 像素」的时刻（速度越快帧越密，越慢帧越稀）。
+        // 位移按真实 dt 累加，帧率降低不改变平均阅读速度。
+        ctx.request_repaint_after(auto_read.next_frame_delay(auto_read_prefs, sess.view_mode));
     } else if let Some(remaining) = auto_read.pause_overlay_remaining() {
         if !remaining.is_zero() {
             ctx.request_repaint_after(remaining);
@@ -1493,7 +1497,13 @@ fn render_scroll(
     // 只有存在一次性目标（翻页 / 跳转 / 自动阅读注入 / 恢复进度 / 重排）时才注入 offset；
     // 否则保持 ScrollArea 自身状态，滚轮 / 拖动 / 滚动条不会被覆盖。
     let pending = sess.pending_scroll.take();
-    let mut area = egui::ScrollArea::vertical().id_salt("reader_scroll");
+    // `animated(false)`：程序化设置 offset 时不要让 egui 再起自己的滚动动画。
+    // 我们按「够 1 像素才画一帧」的节奏自己推进（见 AutoRead::next_frame_delay），
+    // egui 的动画目标一旦设上就会每帧 request_repaint，把帧率变成「能画多快画多快」，
+    // 软件渲染下就是 CPU 打满（自动阅读滚动模式实测 400%+）。
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt("reader_scroll")
+        .animated(false);
     if let Some(y) = pending {
         area = area.vertical_scroll_offset(y);
     }

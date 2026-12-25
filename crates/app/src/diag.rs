@@ -26,6 +26,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// 主函数侧仍需拿到「本次共渲染了多少帧」。
 pub static FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// 进程启动时刻（首次调用 `ms_since_start` 时固定）：用于给性能相关日志打毫秒级相对时间，
+/// 便于从一份日志里直接读出「打开书籍到正文出现」这类耗时。
+pub fn ms_since_start() -> u128 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis()
+}
+
 /// 进入一帧时自增，返回本次的 1 基帧号。
 pub fn bump_frame() -> u64 {
     FRAME_COUNT.fetch_add(1, Ordering::Relaxed) + 1
@@ -55,6 +64,15 @@ pub fn file_logging_enabled() -> bool {
             std::env::var("YOUMENG_LOG_FILE").ok().as_deref(),
             Some("1") | Some("true") | Some("TRUE")
         )
+}
+
+/// 是否输出性能采样日志（帧率 / 帧耗时 / 字形图集占用）。默认关闭，
+/// 排障时设置 `YOUMENG_PERF=1`（配合 `YOUMENG_LOG_FILE=1` 落盘）。
+pub fn perf_logging_enabled() -> bool {
+    matches!(
+        std::env::var("YOUMENG_PERF").ok().as_deref(),
+        Some("1") | Some("true") | Some("TRUE")
+    )
 }
 
 /// 计算日志文件路径：优先 exe 同目录的 `youmeng-reader.log`，不可写则退回临时目录。
