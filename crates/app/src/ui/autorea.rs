@@ -13,25 +13,26 @@ pub struct AutoRead {
     last_page_advance: Instant,
     /// 暂停指示条的最近显示时刻；暂停 3 秒后自动隐藏。
     overlay_poked_at: Instant,
+    /// 下一帧的**绝对**截止时刻（帧节奏用）。
+    ///
+    /// 用绝对时刻而不是「从现在起等多久」：egui 的 `request_repaint_after` 内部会减去
+    /// `predicted_dt`（它被夹到 ≥1/60s），于是 25ms 的请求实际只等 8ms，
+    /// 帧率就会从 40fps 变成 270fps（实测单核 595%）。用绝对截止时间 + 补偿
+    /// `predicted_dt`（见 `capabilities::frame_wait`）才能真正锁住帧率。
+    next_due: Instant,
 }
 
 pub const PAUSE_OVERLAY_HIDE_AFTER: Duration = Duration::from_secs(3);
-/// 定时翻页时两帧之间的最小间隔（翻页瞬间需要一帧）。
+/// 自动阅读的帧间隔下限（60fps）。
 pub const MIN_FRAME_DELAY: Duration = Duration::from_micros(16_667);
 /// 自动阅读时两帧之间的最大间隔（4fps 下限，暂停态兜底）。
 pub const MAX_FRAME_DELAY: Duration = Duration::from_millis(250);
-/// 连续滚动的目标帧间隔：每帧约移动 [`SCROLL_PX_PER_FRAME`] 像素，
-/// 因此帧间隔 = 2 / 速度，并夹在 [`SCROLL_DELAY_MIN`]..=[`SCROLL_DELAY_MAX`]。
+/// 连续滚动的固定帧间隔：**恒定 60fps**。
 ///
-/// 为什么下限是 100ms（10fps）而不是 30fps：软件渲染（Mesa llvmpipe）下一次
-/// 整窗重绘要 17–22ms CPU，60fps 就是 590% 单核占用。实测 33ms 间隔时 eframe
-/// 会退化成「能画多快画多快」（59fps / 132%）；100ms 起才真正限流（约 26%）。
-/// 10fps 下 50px/s 每帧移动 5px，肉眼是连续下移，不会顿跳。
-pub const SCROLL_PX_PER_FRAME: f32 = 2.0;
-/// 连续滚动的最密帧间隔（10fps 上限）。
-pub const SCROLL_DELAY_MIN: Duration = Duration::from_millis(100);
-/// 连续滚动的最稀帧间隔（6fps 下限）。
-pub const SCROLL_DELAY_MAX: Duration = Duration::from_millis(167);
+/// 位移仍然按真实 dt 累加（`tick_scroll`），所以帧率与速度解耦：
+/// 50px/s 时每帧只移动 0.83px（亚像素，肉眼是连续下移），100px/s 时 1.7px。
+/// 恒定 60fps 而不是「几帧一停」，是因为软件渲染下帧率越低越容易被看成台阶。
+pub const SCROLL_FRAME: Duration = MIN_FRAME_DELAY;
 
 impl Default for AutoRead {
     fn default() -> Self {
@@ -41,6 +42,7 @@ impl Default for AutoRead {
             last_tick: Instant::now(),
             last_page_advance: Instant::now(),
             overlay_poked_at: Instant::now(),
+            next_due: Instant::now(),
         }
     }
 }
@@ -132,6 +134,7 @@ impl AutoRead {
         self.last_tick = now;
         self.last_page_advance = now;
         self.overlay_poked_at = now;
+        self.next_due = now;
     }
 
     // 定时翻页方式：到达翻页间隔返回 `true`（调用方跳到下一页边界）。
@@ -166,39 +169,63 @@ impl AutoRead {
         if raw > 1.0 {
             return 0.0;
         }
-        // 低帧率（软件渲染）时也保持平均速度：速度只由真实 dt 决定，帧率由
-        // [`Self::next_frame_delay`] 决定，两者解耦。
+        // 位移只由真实 dt 与速度决定，帧率由 [`Self::next_frame_wait`] 决定，两者解耦：
+        // 掉帧时单帧位移变大，平均速度不变（60fps 下 50px/s 每帧移动 0.83px）。
         let dt = raw.min(MAX_FRAME_DELAY.as_secs_f32() * 2.0);
         let px_per_sec = Self::scroll_pixels_per_second(prefs);
         px_per_sec * dt
     }
 
-    /// 下一帧应该在多久之后重绘（自动阅读的帧节奏）。
-    ///
-    /// 旧实现固定 `request_repaint_after(16ms)`：即使「定时翻页」中间画面完全不动，
-    /// 也要每秒重绘 60 次整窗（软件渲染下 960×720 窗口实测 ~590% 单核占用）。
-    /// 现在按「这一帧到底需不需要画面变化」来算：
-    /// - 定时翻页：只等到「该翻页的那一刻」，中间一帧都不用画（实测降到 ~0%）；
-    /// - 连续滚动：等到「够移动 [`SCROLL_PX_PER_FRAME`] 像素」的时刻（1.5px/帧），
-    ///   速度越快帧越密（上限 30fps），越慢帧越稀（下限 6fps）。
-    pub fn next_frame_delay(
-        &self,
-        prefs: &AutoReadPreferences,
-        view_mode: ReaderViewMode,
-    ) -> Duration {
-        if !self.running() {
-            return MAX_FRAME_DELAY;
-        }
+    /// 一帧的目标间隔：
+    /// - 连续滚动：恒定 [`SCROLL_FRAME`]（60fps）；
+    /// - 定时翻页：等到「该翻页的那一刻」，中间一帧都不画（实测单核 ~2%）。
+    pub fn frame_target(&self, prefs: &AutoReadPreferences, view_mode: ReaderViewMode) -> Duration {
         match view_mode {
             ReaderViewMode::Paged => {
                 // 多给 4ms：避免刚好差一点点没到间隔，白画一帧又等一轮。
                 let remain = self.seconds_until_page(prefs).max(0.0) + 0.004;
                 Duration::from_secs_f32(remain).clamp(MIN_FRAME_DELAY, Duration::from_secs(3600))
             }
+            ReaderViewMode::Scroll => SCROLL_FRAME,
+        }
+    }
+
+    /// 下一帧应该在多久之后重绘（**绝对节拍**，不含 egui 内部会减掉的 `predicted_dt`）。
+    ///
+    /// 为什么不用「从现在起等 X」：egui 的 `Context::request_repaint_after` 会先做
+    /// `delay.saturating_sub(predicted_dt)`，而 `predicted_dt` 被夹到 ≥1/60s。
+    /// 于是请求 25ms 实际只等 8ms，帧率从 40fps 变成 270fps（实测单核 595%）。
+    /// 这里改成维护一个绝对截止时刻：每调用一次就 +一帧，返回「离截止还剩多久」，
+    /// 调用方再把 `predicted_dt` 加回去抵消那次减法（见 `reader::request_next_frame`），
+    /// 这样每帧的**绘制起点**严格落在 16.667ms 的网格上，帧率真正锁死 60fps。
+    pub fn next_frame_wait(
+        &mut self,
+        prefs: &AutoReadPreferences,
+        view_mode: ReaderViewMode,
+    ) -> Duration {
+        if !self.running() {
+            return MAX_FRAME_DELAY;
+        }
+        let target = self.frame_target(prefs, view_mode);
+        let now = Instant::now();
+        match view_mode {
+            // 定时翻页：目标本身随时间收缩（`seconds_until_page`），无需维护网格。
+            ReaderViewMode::Paged => {
+                self.next_due = now + target;
+                target
+            }
+            // 连续滚动：固定网格（每 `target` 一个点）。落在网格上就等下一个点；
+            // 因为输入事件提前画了一帧时，等待时间自然变短，而网格本身不被推动
+            // —— 否则每多画一帧就把节拍往后推一帧，滚动会一顿一顿的。
             ReaderViewMode::Scroll => {
-                let speed = prefs.vertical_speed.max(1) as f32;
-                Duration::from_secs_f32(SCROLL_PX_PER_FRAME / speed)
-                    .clamp(SCROLL_DELAY_MIN, SCROLL_DELAY_MAX)
+                if self.next_due <= now {
+                    // 首次 / 落后（卡顿、拖窗口）：跳到 now 之后的下一个网格点，
+                    // **不补帧**（补帧就是帧率风暴）。
+                    let behind = now.duration_since(self.next_due).as_secs_f32();
+                    let steps = (behind / target.as_secs_f32()).floor() as u32 + 1;
+                    self.next_due += target * steps;
+                }
+                self.next_due - now
             }
         }
     }
@@ -293,56 +320,67 @@ mod tests {
         p.page_interval_seconds = 10;
         let mut a = AutoRead::new();
         a.toggle();
-        let d = a.next_frame_delay(&p, ReaderViewMode::Paged);
+        let d = a.frame_target(&p, ReaderViewMode::Paged);
         assert!(d >= Duration::from_secs(9), "未到翻页时刻不该频繁重绘，实得 {d:?}");
         // 走到翻页时刻：立刻要一帧去翻页。
         a.last_page_advance = Instant::now() - Duration::from_secs(10);
-        let d2 = a.next_frame_delay(&p, ReaderViewMode::Paged);
+        let d2 = a.frame_target(&p, ReaderViewMode::Paged);
         assert!(d2 <= Duration::from_millis(30), "到达翻页时刻应立即重绘，实得 {d2:?}");
-        // 暂停 / 停止：不再需要高频重绘。
+        // 暂停 / 停止：不需要高频重绘。
         a.pause();
-        assert_eq!(a.next_frame_delay(&p, ReaderViewMode::Paged), MAX_FRAME_DELAY);
+        assert_eq!(a.next_frame_wait(&p, ReaderViewMode::Paged), MAX_FRAME_DELAY);
         a.stop();
-        assert_eq!(a.next_frame_delay(&p, ReaderViewMode::Scroll), MAX_FRAME_DELAY);
+        assert_eq!(a.next_frame_wait(&p, ReaderViewMode::Scroll), MAX_FRAME_DELAY);
     }
 
-    /// 连续滚动：帧间隔 = 移动 2 像素所需时间（夹在 6–10fps），速度越快帧越密、越慢帧越稀。
+    /// 连续滚动：与速度无关，恒定 60fps（位移按真实 dt 累加，慢速时每帧 <1px）。
     #[test]
-    fn scroll_mode_frame_delay_follows_speed() {
+    fn scroll_mode_targets_constant_60fps() {
         let mut p = AutoReadPreferences::default();
         let mut a = AutoRead::new();
         a.toggle();
-        p.vertical_speed = 100;
-        let fast = a.next_frame_delay(&p, ReaderViewMode::Scroll);
-        p.vertical_speed = 20;
-        let mid = a.next_frame_delay(&p, ReaderViewMode::Scroll);
-        p.vertical_speed = 2;
-        let slow = a.next_frame_delay(&p, ReaderViewMode::Scroll);
-        assert!(fast <= mid && mid < slow, "速度越慢帧间隔越大: {fast:?} {mid:?} {slow:?}");
-        assert!(fast >= SCROLL_DELAY_MIN && slow <= SCROLL_DELAY_MAX);
-        // 20px/s：2px / 20px/s = 100ms/帧（10fps，每帧 2 像素）。
-        assert!(
-            (mid.as_secs_f32() - 0.100).abs() < 0.005,
-            "20px/s 应约 100ms/帧，实得 {mid:?}"
-        );
-        // 100px/s：2px / 100px/s = 20ms < 100ms 下限 → 夹到 100ms（每帧 10 像素）。
-        assert_eq!(fast, SCROLL_DELAY_MIN);
-        // 2px/s：750ms > 167ms 上限 → 夹到 167ms（约 6fps）。
-        assert_eq!(slow, SCROLL_DELAY_MAX);
-        // 默认速度 40px/s：2px / 40px/s = 50ms → 夹到 100ms（10fps，每帧 4 像素）。
-        p.vertical_speed = AutoReadPreferences::default().vertical_speed;
-        let default_delay = a.next_frame_delay(&p, ReaderViewMode::Scroll);
-        assert_eq!(default_delay, SCROLL_DELAY_MIN);
-        // 关键回归：任何速度下帧间隔都不小于 100ms —— 低于这个值 eframe 会退化成
-        // 「能画多快画多快」（实测 59fps / 132% 单核），这正是旧版 CPU 打满的原因。
-        for speed in [2u32, 5, 10, 20, 40, 60, 80, 100] {
+        for speed in [2u32, 10, 40, 100] {
             p.vertical_speed = speed;
-            let d = a.next_frame_delay(&p, ReaderViewMode::Scroll);
-            assert!(
-                d >= SCROLL_DELAY_MIN && d <= SCROLL_DELAY_MAX,
-                "{speed}px/s 的帧间隔 {d:?} 超出 100..=167ms"
+            assert_eq!(
+                a.frame_target(&p, ReaderViewMode::Scroll),
+                SCROLL_FRAME,
+                "{speed}px/s 也应恒定 60fps"
             );
+            // 每帧位移 = 速度 x 16.7ms：最快 100px/s 也只有 1.67px（顺滑）。
+            let px = speed as f32 * SCROLL_FRAME.as_secs_f32();
+            assert!(px <= 1.7, "{speed}px/s 每帧 {px}px 太多，会看出台阶");
         }
+    }
+
+    /// 绝对节拍：首帧等满一帧；之后等待时间自动扣掉已流逝的时间，节拍不漂移；
+    /// 落后时重新起拍而不补帧（否则就是帧率风暴）。
+    #[test]
+    fn next_frame_wait_keeps_absolute_cadence() {
+        let mut p = AutoReadPreferences::default();
+        let mut a = AutoRead::new();
+        a.toggle();
+        let first = a.next_frame_wait(&p, ReaderViewMode::Scroll);
+        assert!(
+            (first.as_secs_f32() - SCROLL_FRAME.as_secs_f32()).abs() < 0.002,
+            "首帧应等满一帧，实得 {first:?}"
+        );
+        // 「画了一帧」花掉 6ms 后再问：等待时间相应缩短，绝对节拍不漂移。
+        std::thread::sleep(Duration::from_millis(6));
+        let second = a.next_frame_wait(&p, ReaderViewMode::Scroll);
+        assert!(
+            second < first
+                && second >= Duration::from_millis(6)
+                && second <= Duration::from_millis(12),
+            "应剩约 10ms，实得 {second:?}"
+        );
+        // 落后 200ms（窗口被拖动等）：对齐到下一个网格点，等待时间在一个帧间隔之内，
+        // 且**不补帧**（不会连画好几帧）。
+        std::thread::sleep(Duration::from_millis(200));
+        let third = a.next_frame_wait(&p, ReaderViewMode::Scroll);
+        assert!(
+            !third.is_zero() && third <= SCROLL_FRAME,
+            "落后时应对齐到下一个网格点（0 < wait <= 一帧），实得 {third:?}"
+        );
     }
 
     /// 平均速度必须与帧率无关：帧间隔变大时单帧位移同比变大。

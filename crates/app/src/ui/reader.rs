@@ -701,12 +701,15 @@ pub fn show(
         }
     }
     if auto_read.running() {
-        // 按需帧节奏（旧实现固定 60fps，即使定时翻页中间画面完全不动也要整窗重绘，
-        // 软件渲染下 CPU 直接打满）：
-        // - 定时翻页：只等到翻页时刻；
-        // - 连续滚动：等到「够移动 1 像素」的时刻（速度越快帧越密，越慢帧越稀）。
-        // 位移按真实 dt 累加，帧率降低不改变平均阅读速度。
-        ctx.request_repaint_after(auto_read.next_frame_delay(auto_read_prefs, sess.view_mode));
+        // 帧节奏：连续滚动恒定 60fps（位移按真实 dt 累加，慢速时每帧不足 1px），
+        // 定时翻页只在翻页时刻要一帧。
+        //
+        // 注意 `request_repaint_after` 内部会减掉 `predicted_dt`（夹到 ≥1/60s），
+        // 所以这里把它加回去，让实际等待等于我们算出的节拍：
+        // 否则 16.7ms 的请求会退化成「立即重绘」，帧率变成能画多快就多快。
+        let wait = auto_read.next_frame_wait(auto_read_prefs, sess.view_mode);
+        let pred = ctx.input(|i| i.predicted_dt.clamp(0.0, 0.05));
+        ctx.request_repaint_after(wait + Duration::from_secs_f32(pred));
     } else if let Some(remaining) = auto_read.pause_overlay_remaining() {
         if !remaining.is_zero() {
             ctx.request_repaint_after(remaining);

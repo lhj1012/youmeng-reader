@@ -1357,10 +1357,19 @@ impl eframe::App for YoumengApp {
                             } else {
                                 "off"
                             };
+                            // egui 在 request_repaint_after 里会减去 predicted_dt（见 egui
+                            // context.rs），如果它大于我们请求的间隔，请求就会退化成「立即重绘」。
+                            // 这三个 dt 是定位「帧率不受控」的关键数据。
+                            let (pred, stable, unstable) = ctx.input(|i| {
+                                (i.predicted_dt, i.stable_dt, i.unstable_dt)
+                            });
                             crate::diag::log_line(&format!(
-                                "perf: frame={frame_no} fps={fps:.1} frame_ms={:.2} atlas={aw}x{ah} fill={fill:.3} mode={mode} auto={auto} speed={}",
+                                "perf: frame={frame_no} fps={fps:.1} frame_ms={:.2} atlas={aw}x{ah} fill={fill:.3} mode={mode} auto={auto} speed={} pred_dt={:.1}ms stable={:.1}ms unstable={:.1}ms",
                                 1000.0 / fps.max(0.001),
-                                self.auto_read_prefs.vertical_speed
+                                self.auto_read_prefs.vertical_speed,
+                                pred * 1000.0,
+                                stable * 1000.0,
+                                unstable * 1000.0
                             ));
                             *g = Some((now, frame_no));
                         }
