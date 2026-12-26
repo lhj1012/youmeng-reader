@@ -6,7 +6,7 @@
 
 use egui::{Context, RichText, Ui};
 use crate::performance::PerformancePreferences;
-use youmeng_core::prefs_ext::{AutoReadPreferences, InputBindings, ReaderCommand};
+use youmeng_core::prefs_ext::{AutoReadPreferences, BossKeyAction, BossKeyPrefs, InputBindings, ReaderCommand};
 use youmeng_core::settings::ThemeMode;
 
 use super::theme::{self, tokens};
@@ -292,12 +292,16 @@ pub fn autoread_page(ui: &mut Ui, prefs: &mut AutoReadPreferences) -> bool {
 /// 字段与 xaocen `WindowsShellPreferences.showTaskbarIcon / showTrayIcon` 对应。
 pub fn window_shell_page(
     ui: &mut Ui,
+    ctx: &Context,
     prefs: &mut crate::shell::WindowShellPrefs,
+    boss: &mut BossKeyPrefs,
+    boss_recording: &mut bool,
     performance: &mut PerformancePreferences,
     toast: &mut Option<String>,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let p = theme::current_palette(ui.ctx());
     let mut changed = false;
+    let mut boss_changed = false;
     let mut performance_changed = false;
     ui.add_space(4.0);
     ui.label(
@@ -371,6 +375,169 @@ pub fn window_shell_page(
         .color(p.on_surface_variant),
     );
 
+    // ---- 老板键 ----
+    ui.add_space(16.0);
+    widgets::section_label(ui, &p, "老板键（全局热键）");
+    widgets::card(ui, &p, |ui| {
+        ui.add_space(6.0);
+        let mut enabled = boss.enabled;
+        if widgets::toggle_row(
+            ui,
+            &p,
+            "⌨",
+            "启用老板键",
+            "在任何窗口下按下组合键都能立刻隐藏/退出（系统级热键，不是只有本窗口有效）",
+            &mut enabled,
+        ) {
+            boss.enabled = enabled;
+            boss_changed = true;
+        }
+        ui.add_space(4.0);
+
+        // 组合键 + 录制
+        let combo_text = if *boss_recording {
+            let held = held_modifier_text(ctx);
+            if held.is_empty() {
+                "按下组合键…（Esc 取消）".to_string()
+            } else {
+                format!("{held}+…（Esc 取消）")
+            }
+        } else {
+            boss.label()
+        };
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("组合键")
+                        .size(tokens::FONT_SETTINGS_BODY)
+                        .color(p.on_surface),
+                )
+                .truncate(),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(format!("[ {combo_text} ]"))
+                    .size(tokens::FONT_SETTINGS_SMALL)
+                    .color(p.on_surface_variant),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::outlined_button(ui, &p, if *boss_recording { "取消" } else { "录制" })
+                    .clicked()
+                {
+                    *boss_recording = !*boss_recording;
+                    if *boss_recording {
+                        *toast = Some(
+                            "请按住 Ctrl / Alt / Shift 再按一个键（A-Z、0-9、F1-F12、Space）"
+                                .to_string(),
+                        );
+                    }
+                }
+            });
+        });
+
+        // 录制态：捕获按键（读事件里的修饰键，避免用户松开 Ctrl 后再读状态）。
+        if *boss_recording {
+            let mut captured: Option<(String, bool, bool, bool)> = None;
+            let mut cancel = false;
+            let mut no_modifier = false;
+            ctx.input(|i| {
+                for ev in &i.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed,
+                        repeat,
+                        modifiers,
+                        ..
+                    } = ev
+                    {
+                        if *pressed && !*repeat {
+                            if *key == egui::Key::Escape {
+                                cancel = true;
+                            } else if !(modifiers.ctrl || modifiers.alt || modifiers.shift) {
+                                no_modifier = true;
+                            } else {
+                                captured = Some((
+                                    key.name().to_string(),
+                                    modifiers.ctrl,
+                                    modifiers.alt,
+                                    modifiers.shift,
+                                ));
+                            }
+                        }
+                    }
+                }
+            });
+            if let Some((key, ctrl, alt, shift)) = captured {
+                boss.key = key;
+                boss.ctrl = ctrl;
+                boss.alt = alt;
+                boss.shift = shift;
+                *boss_recording = false;
+                boss_changed = true;
+            } else if cancel {
+                *boss_recording = false;
+            } else if no_modifier {
+                *toast = Some("老板键必须带修饰键：请按住 Ctrl / Alt / Shift 再按一个键".to_string());
+            }
+        }
+
+        ui.add_space(6.0);
+        // 动作二选一
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("按下后")
+                        .size(tokens::FONT_SETTINGS_BODY)
+                        .color(p.on_surface),
+                )
+                .truncate(),
+            );
+            ui.add_space(8.0);
+            if widgets::choice_chip(ui, &p, "隐藏到托盘", boss.action == BossKeyAction::Hide)
+                .clicked()
+                && boss.action != BossKeyAction::Hide
+            {
+                boss.action = BossKeyAction::Hide;
+                boss_changed = true;
+            }
+            ui.add_space(4.0);
+            if widgets::choice_chip(ui, &p, "退出应用", boss.action == BossKeyAction::Quit)
+                .clicked()
+                && boss.action != BossKeyAction::Quit
+            {
+                boss.action = BossKeyAction::Quit;
+                boss_changed = true;
+            }
+        });
+        ui.add_space(4.0);
+        // 生效状态（Windows 才有全局热键）
+        let status = if !boss.enabled {
+            "未启用".to_string()
+        } else {
+            match crate::shell::boss_key_status() {
+                Some(Ok(combo)) => format!("已生效：{combo} → {}", boss.action.label()),
+                Some(Err(e)) => format!("未生效：{e}"),
+                None => "等待注册…".to_string(),
+            }
+        };
+        ui.label(
+            RichText::new(status)
+                .size(tokens::FONT_SETTINGS_SMALL)
+                .color(p.on_surface_variant),
+        );
+        ui.add_space(6.0);
+    });
+
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(
+            "右上角 X 现在会隐藏到托盘（有托盘图标时）；想真正退出请用托盘右键菜单「退出」，\
+             或把老板键设成「退出应用」。关掉托盘图标时 X 仍会直接退出，避免窗口找不回来。",
+        )
+        .size(tokens::FONT_SETTINGS_SMALL)
+        .color(p.on_surface_variant),
+    );
+
     ui.add_space(16.0);
     widgets::section_label(ui, &p, "性能优先");
     widgets::card(ui, &p, |ui| {
@@ -409,5 +576,21 @@ pub fn window_shell_page(
         .size(tokens::FONT_SETTINGS_SMALL)
         .color(p.on_surface_variant),
     );
-    (changed, performance_changed)
+    (changed, boss_changed, performance_changed)
+}
+
+/// 录制老板键时显示当前按住的修饰键（`Ctrl+Alt`），没有则返回空串。
+fn held_modifier_text(ctx: &Context) -> String {
+    let (ctrl, alt, shift) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.alt, i.modifiers.shift));
+    let mut parts: Vec<&str> = Vec::new();
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    parts.join("+")
 }

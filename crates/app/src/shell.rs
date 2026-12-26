@@ -5,8 +5,12 @@
 //! - `TaskbarCreated` 时先删后加；
 //! - `WS_EX_TOOLWINDOW / WS_EX_APPWINDOW` 控制任务栏按钮；
 //! - 托盘左键恢复窗口，右键「显示 / 隐藏 / 退出」。
+//! - 右上角 X 由 app 层拦下（改为隐藏到托盘）；真正退出走托盘菜单或老板键。
+//! - 老板键：系统级全局热键（`RegisterHotKey`），动作可配「隐藏到托盘 / 退出应用」。
 //!
 //! 非 Windows 平台为 no-op。
+
+use youmeng_core::prefs_ext::BossKeyPrefs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowShellPrefs {
@@ -39,6 +43,135 @@ impl WindowShellPrefs {
 
 pub const KEY_SHOW_TASKBAR: &str = "window.show_taskbar";
 pub const KEY_SHOW_TRAY: &str = "window.show_tray";
+/// 老板键设置的 app_settings KV 键（JSON）。
+pub const KEY_BOSS_KEY: &str = "boss_key.v1";
+
+/// egui `Key::name()` → Win32 虚拟键码（VK）。
+///
+/// 只开放「带修饰键也不会撞普通输入」的键：字母、数字、F1–F24、Space 与几个导航键。
+pub fn vk_for_key_name(name: &str) -> Option<u32> {
+    let name = name.trim();
+    let bytes = name.as_bytes();
+    if bytes.len() == 1 {
+        let c = bytes[0];
+        if c.is_ascii_uppercase() || c.is_ascii_digit() {
+            return Some(c as u32);
+        }
+        if c.is_ascii_lowercase() {
+            return Some(c.to_ascii_uppercase() as u32);
+        }
+    }
+    if let Some(rest) = name.strip_prefix('F') {
+        if let Ok(n) = rest.parse::<u32>() {
+            if (1..=24).contains(&n) {
+                return Some(0x70 + n - 1);
+            }
+        }
+    }
+    match name {
+        "Space" => Some(0x20),
+        "Insert" => Some(0x2D),
+        "Delete" => Some(0x2E),
+        "Home" => Some(0x24),
+        "End" => Some(0x23),
+        "PageUp" => Some(0x21),
+        "PageDown" => Some(0x22),
+        _ => None,
+    }
+}
+
+/// 修饰键 → Win32 `fsModifiers`（含 `MOD_NOREPEAT`：按住不重复触发）。
+pub fn win_modifiers(ctrl: bool, alt: bool, shift: bool) -> u32 {
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_SHIFT: u32 = 0x0004;
+    const MOD_NOREPEAT: u32 = 0x4000;
+    let mut m = 0u32;
+    if alt {
+        m |= MOD_ALT;
+    }
+    if ctrl {
+        m |= MOD_CONTROL;
+    }
+    if shift {
+        m |= MOD_SHIFT;
+    }
+    m | MOD_NOREPEAT
+}
+
+/// 老板键注册状态（给设置页显示）：`None` = 未启用；`Some(Ok(组合键))` = 已生效；
+/// `Some(Err(原因))` = 未生效（键不支持 / 被占用）。
+pub fn boss_key_status() -> Option<Result<String, String>> {
+    #[cfg(windows)]
+    {
+        imp::boss_status()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 把主窗口隐藏到托盘（右上角 X 与老板键「隐藏」都走这里）。
+///
+/// 用 `Minimized(true)` 而不是 `Visible(false)` / 裸 `ShowWindow(SW_HIDE)`：
+/// 本应用本来就用 WS_EX_TOOLWINDOW 隐藏任务栏按钮，最小化后窗口从屏幕与任务栏一起消失，
+/// 用户看到的效果就是「藏到托盘」；而最小化是 winit 正常跟踪的窗口状态 ——
+/// 裸 SW_HIDE 会让它的事件循环空转（实测隐藏后持续吃满一个核），
+/// `Visible(false)` 在部分时序下也会（隐藏/绘制竞争）。
+pub fn hide_to_tray(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    #[cfg(windows)]
+    imp::balloon_hidden_to_tray();
+}
+
+/// 老板键在窗口过程里**只登记意图**，真正的隐藏/退出放到下一帧做。
+///
+/// 直接在 `WM_HOTKEY` 处理里 `ShowWindow(SW_HIDE)` 会把窗口藏在它自己的消息处理里，
+/// 实测会让 eframe 的事件循环空转（隐藏后仍持续吃满一个核）。延后一帧再隐藏则完全正常。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BossAction {
+    Hide,
+    Quit,
+}
+
+/// 取走老板键待执行动作（每帧调用一次）。
+pub fn take_boss_action() -> Option<BossAction> {
+    #[cfg(windows)]
+    {
+        imp::take_boss_action()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 请求退出（真正关闭应用）。下一帧由 app 放行关闭请求。
+pub fn request_quit() {
+    #[cfg(windows)]
+    imp::request_quit();
+}
+
+/// 录制老板键时用的「临时停用」副本（保留键名与动作，只把 enabled 关掉）。
+pub fn suspended(boss: &BossKeyPrefs) -> BossKeyPrefs {
+    BossKeyPrefs {
+        enabled: false,
+        ..boss.clone()
+    }
+}
+
+/// 取走「确实要退出」的标记（托盘菜单退出、老板键「退出应用」会置位）。
+pub fn take_quit_request() -> bool {
+    #[cfg(windows)]
+    {
+        imp::take_quit_request()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
 
 pub fn load(store: &youmeng_core::store::Store) -> WindowShellPrefs {
     WindowShellPrefs {
@@ -84,11 +217,20 @@ impl ShellController {
         }
     }
 
-    pub fn apply(&mut self, hwnd: isize, prefs: WindowShellPrefs) {
+    pub fn apply(&mut self, hwnd: isize, prefs: WindowShellPrefs, boss: &BossKeyPrefs) {
         if hwnd == 0 {
             return;
         }
         let prefs = prefs.sanitized();
+        #[cfg(windows)]
+        {
+            // 老板键：内部按「目标组合键」去重，值没变时每帧只做一次原子比较。
+            imp::apply_boss_key(hwnd, boss);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = boss;
+        }
         #[cfg(windows)]
         {
             // 每帧校验窗口实际扩展样式（GetWindowLongPtr 开销可忽略）：
@@ -151,6 +293,13 @@ mod imp {
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_RBUTTONUP: u32 = 0x0205;
     const WM_CONTEXTMENU: u32 = 0x007B;
+    const WM_HOTKEY: u32 = 0x0312;
+
+    /// 老板键热键 id（RegisterHotKey 的 id 需在 0x0000..0xBFFF 内）。
+    const HOTKEY_BOSS: i32 = 0x6001;
+    const NIM_MODIFY: u32 = 1;
+    const NIF_INFO: u32 = 0x10;
+    const NIIF_INFO: u32 = 0x1;
 
     const TRAY_CALLBACK: u32 = 0x8000 + 42;
     const TRAY_SHOW_COMMAND: usize = 0x5001;
@@ -183,6 +332,18 @@ mod imp {
     static TRAY_ADDED: AtomicBool = AtomicBool::new(false);
     static SUBCLASS_INSTALLED: AtomicBool = AtomicBool::new(false);
     static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+    /// 已生效的老板键组合：`(mods << 16) | vk`，0 = 未注册。
+    static BOSS_REGISTERED: AtomicU32 = AtomicU32::new(0);
+    /// 上一次尝试注册的组合（失败也算「试过」，避免每帧重试刷屏）。
+    static BOSS_TRIED: AtomicU32 = AtomicU32::new(0);
+    /// 老板键动作：false = 隐藏到托盘，true = 退出应用。
+    static BOSS_IS_QUIT: AtomicBool = AtomicBool::new(false);
+    /// 「确实退出」标记：托盘菜单退出 / 老板键退出会置位，app 层据此放行关闭。
+    static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+    /// 托盘气泡只提示一次（避免每次隐藏都弹）。
+    static BALLOON_SHOWN: AtomicBool = AtomicBool::new(false);
+    /// 老板键登记的动作：0 = 无，1 = 隐藏到托盘，2 = 退出应用。
+    static PENDING_ACTION: AtomicU32 = AtomicU32::new(0);
 
     #[repr(C)]
     struct Point {
@@ -247,6 +408,9 @@ mod imp {
         fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
         fn IsIconic(hwnd: Hwnd) -> i32;
         fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn RegisterHotKey(hwnd: Hwnd, id: i32, fs_modifiers: u32, vk: u32) -> i32;
+        fn UnregisterHotKey(hwnd: Hwnd, id: i32) -> i32;
+        fn InvalidateRect(hwnd: Hwnd, rect: *const c_void, erase: i32) -> i32;
         fn RegisterWindowMessageW(name: *const u16) -> u32;
         fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
         fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
@@ -349,6 +513,146 @@ mod imp {
         }
     }
 
+    /// 托盘气泡提示（只在第一次隐藏到托盘时弹一次）。
+    unsafe fn balloon_once(title: &str, text: &str) {
+        if !TRAY_ADDED.load(Ordering::Acquire) {
+            return;
+        }
+        if BALLOON_SHOWN.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut data = fill_nid("Youmeng Reader");
+        data.u_flags = NIF_INFO;
+        data.dw_info_flags = NIIF_INFO;
+        for (i, u) in text.encode_utf16().take(255).enumerate() {
+            data.sz_info[i] = u;
+        }
+        for (i, u) in title.encode_utf16().take(63).enumerate() {
+            data.sz_info_title[i] = u;
+        }
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &mut data);
+    }
+
+    /// 隐藏到托盘后弹一次气泡（隐藏动作本身由 app 层用 ViewportCommand 完成）。
+    pub fn balloon_hidden_to_tray() {
+        unsafe {
+            balloon_once(
+                "已隐藏到托盘",
+                "Youmeng Reader 仍在后台运行，点托盘图标可重新打开",
+            );
+        }
+        crate::diag::log_line("shell: hidden to tray");
+    }
+
+    pub fn take_quit_request() -> bool {
+        QUIT_REQUESTED.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn request_quit() {
+        QUIT_REQUESTED.store(true, Ordering::Release);
+    }
+
+    pub fn take_boss_action() -> Option<super::BossAction> {
+        match PENDING_ACTION.swap(0, Ordering::AcqRel) {
+            1 => Some(super::BossAction::Hide),
+            2 => Some(super::BossAction::Quit),
+            _ => None,
+        }
+    }
+
+    /// 老板键注册状态（设置页显示用）。
+    pub fn boss_status() -> Option<Result<String, String>> {
+        let want = BOSS_TRIED.load(Ordering::Acquire);
+        if want == 0 && BOSS_REGISTERED.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let registered = BOSS_REGISTERED.load(Ordering::Acquire);
+        if registered == 0 {
+            return Some(Err(BOSS_ERROR
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "老板键未生效".to_string())));
+        }
+        Some(Ok(BOSS_LABEL.lock().ok().and_then(|g| g.clone()).unwrap_or_default()))
+    }
+
+    /// 老板键注册错误（最近一次失败原因）。
+    static BOSS_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    /// 已生效组合键的可读文本（给设置页显示）。
+    static BOSS_LABEL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    /// 按设置注册 / 注销老板键。值没变时每帧只做一次原子比较。
+    pub fn apply_boss_key(hwnd: Hwnd, boss: &youmeng_core::prefs_ext::BossKeyPrefs) {
+        use youmeng_core::prefs_ext::BossKeyAction;
+        BOSS_IS_QUIT.store(
+            matches!(boss.action, BossKeyAction::Quit),
+            Ordering::Release,
+        );
+        let (want, err) = if boss.enabled {
+            match super::vk_for_key_name(&boss.key) {
+                Some(vk) if boss.has_modifier() => {
+                    let mods = super::win_modifiers(boss.ctrl, boss.alt, boss.shift);
+                    (Some((mods, vk)), None)
+                }
+                Some(_) => (
+                    None,
+                    Some("老板键至少要有一个修饰键（Ctrl / Alt / Shift）".to_string()),
+                ),
+                None => (
+                    None,
+                    Some(format!(
+                        "不支持的按键「{}」：可用 A-Z、0-9、F1-F12、Space 等",
+                        boss.key
+                    )),
+                ),
+            }
+        } else {
+            (None, None)
+        };
+        let want_key = match want {
+            Some((mods, vk)) => (mods << 16) | (vk & 0xFFFF),
+            None => 0,
+        };
+        if BOSS_TRIED.swap(want_key, Ordering::AcqRel) == want_key {
+            // 目标没变：保留上次结果（含失败原因），不再重复注册。
+            return;
+        }
+        unsafe {
+            if BOSS_REGISTERED.load(Ordering::Acquire) != 0 {
+                let _ = UnregisterHotKey(hwnd, HOTKEY_BOSS);
+                BOSS_REGISTERED.store(0, Ordering::Release);
+            }
+            let mut final_err = err;
+            if let Some((mods, vk)) = want {
+                let ok = RegisterHotKey(hwnd, HOTKEY_BOSS, mods, vk);
+                if ok != 0 {
+                    BOSS_REGISTERED.store(want_key, Ordering::Release);
+                    if let Ok(mut g) = BOSS_LABEL.lock() {
+                        *g = Some(boss.label());
+                    }
+                    crate::diag::log_line(&format!("shell: boss key registered ({})", boss.label()));
+                } else {
+                    final_err = Some(format!(
+                        "组合键 {} 注册失败（可能已被其它程序占用）",
+                        boss.label()
+                    ));
+                    crate::diag::log_line(&format!(
+                        "shell: RegisterHotKey failed ({})",
+                        boss.label()
+                    ));
+                }
+            } else if boss.enabled {
+                crate::diag::log_line("shell: boss key not registered (invalid combo)");
+            } else {
+                crate::diag::log_line("shell: boss key disabled");
+            }
+            if let Ok(mut g) = BOSS_ERROR.lock() {
+                *g = final_err;
+            }
+        }
+    }
+
     unsafe fn show_tray_menu(owner: Hwnd) {
         let menu = CreatePopupMenu();
         if menu == 0 {
@@ -402,16 +706,43 @@ mod imp {
                     return 0;
                 }
                 TRAY_HIDE_COMMAND => {
-                    hide_main_window();
+                    // 交给 app 用 ViewportCommand 隐藏（裸 SW_HIDE 会让事件循环空转）。
+                    PENDING_ACTION.store(1, Ordering::Release);
+                    PostMessageW(hwnd, WM_NULL, 0, 0);
+                    InvalidateRect(hwnd, null(), 0);
                     return 0;
                 }
                 TRAY_EXIT_COMMAND => {
+                    // 真的退出：置位标记，app 层收到 close 请求时才会放行。
+                    QUIT_REQUESTED.store(true, Ordering::Release);
                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
                     return 0;
                 }
                 _ => {}
             },
+            WM_HOTKEY => {
+                if wparam as i32 == HOTKEY_BOSS {
+                    if BOSS_IS_QUIT.load(Ordering::Acquire) {
+                        // 退出：置位后直接发 WM_CLOSE。即使窗口已隐藏也能走到（不依赖下一帧）。
+                        crate::diag::log_line("shell: boss key -> quit");
+                        QUIT_REQUESTED.store(true, Ordering::Release);
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    } else {
+                        // 隐藏：登记意图由下一帧执行（裸 SW_HIDE 会让事件循环空转）。
+                        crate::diag::log_line("shell: boss key -> hide to tray");
+                        PENDING_ACTION.store(1, Ordering::Release);
+                        PostMessageW(hwnd, WM_NULL, 0, 0);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    return 0;
+                }
+            }
             WM_DESTROY => {
+                unsafe {
+                    if BOSS_REGISTERED.swap(0, Ordering::AcqRel) != 0 {
+                        let _ = UnregisterHotKey(hwnd, HOTKEY_BOSS);
+                    }
+                }
                 remove_tray_icon();
                 SUBCLASS_INSTALLED.store(false, Ordering::Release);
             }
@@ -562,5 +893,47 @@ mod tests {
         .sanitized();
         assert!(!fixed.show_taskbar);
         assert!(fixed.show_tray);
+    }
+
+    #[test]
+    fn boss_key_vk_mapping_covers_common_keys() {
+        assert_eq!(vk_for_key_name("K"), Some(0x4B));
+        assert_eq!(vk_for_key_name("k"), Some(0x4B), "小写也要能映射");
+        assert_eq!(vk_for_key_name("0"), Some(0x30));
+        assert_eq!(vk_for_key_name("F9"), Some(0x78));
+        assert_eq!(vk_for_key_name("F12"), Some(0x7B));
+        assert_eq!(vk_for_key_name("Space"), Some(0x20));
+        // 会劫持普通输入的键不开放。
+        assert_eq!(vk_for_key_name("Escape"), None);
+        assert_eq!(vk_for_key_name("F25"), None);
+        assert_eq!(vk_for_key_name(""), None);
+        assert_eq!(vk_for_key_name("Ctrl"), None);
+    }
+
+    #[test]
+    fn win_modifiers_pack_flags_with_norepeat() {
+        const MOD_ALT: u32 = 0x0001;
+        const MOD_CONTROL: u32 = 0x0002;
+        const MOD_SHIFT: u32 = 0x0004;
+        const MOD_NOREPEAT: u32 = 0x4000;
+        assert_eq!(
+            win_modifiers(true, true, false),
+            MOD_NOREPEAT | MOD_ALT | MOD_CONTROL
+        );
+        assert_eq!(win_modifiers(false, false, false), MOD_NOREPEAT);
+        assert_eq!(win_modifiers(false, false, true), MOD_NOREPEAT | MOD_SHIFT);
+    }
+
+    #[test]
+    fn suspended_boss_key_keeps_combo_but_disabled() {
+        let b = BossKeyPrefs {
+            enabled: true,
+            ..Default::default()
+        };
+        let s = suspended(&b);
+        assert!(!s.enabled, "录制期间必须临时注销热键");
+        assert_eq!(s.key, b.key);
+        assert_eq!(s.action, b.action);
+        assert_eq!(s.label(), b.label());
     }
 }

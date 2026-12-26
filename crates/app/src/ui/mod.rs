@@ -29,7 +29,9 @@ use std::path::PathBuf;
 
 use youmeng_core::book::{Book, BookFormat, BookImage};
 use youmeng_core::import::toc_scan::{scan_chapters, TocEntry as ScannedTocEntry};
-use youmeng_core::prefs_ext::{AutoReadPreferences, InputBindings, ReaderViewMode};
+use youmeng_core::prefs_ext::{
+    AutoReadPreferences, BossKeyAction, BossKeyPrefs, InputBindings, ReaderViewMode,
+};
 use youmeng_core::settings::ReaderPreferences;
 use youmeng_core::store::Store;
 
@@ -1019,6 +1021,10 @@ pub struct YoumengApp {
     toast_shown: Option<String>,
     /// 窗口入口偏好：在状态栏（任务栏）/ 托盘栏显示图标，至少保留一个。
     pub window_prefs: crate::shell::WindowShellPrefs,
+    /// 老板键（系统级全局热键）设置：隐藏到托盘 / 退出应用。
+    pub boss_key: BossKeyPrefs,
+    /// 正在录制老板键组合（设置页按下按键时捕获）。
+    pub boss_recording: bool,
     /// 性能优先 / 显卡加速偏好（显卡加速下一次启动生效）。
     pub performance: crate::performance::PerformancePreferences,
     /// Windows 外壳控制器：任务栏按钮（ITaskbarList）与托盘图标（Shell_NotifyIconW）。
@@ -1098,6 +1104,12 @@ impl YoumengApp {
         let input_bindings = store.load_input_bindings().unwrap_or_default();
         let auto_read_prefs = store.load_auto_read().unwrap_or_default();
         let window_prefs = crate::shell::load(&store);
+        let boss_key = store
+            .get_app_json::<BossKeyPrefs>(crate::shell::KEY_BOSS_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .sanitized();
         let performance = crate::performance::load(&store);
         crate::performance::apply_process_priority(performance.priority_boost);
         theme::apply_app_theme(&cc.egui_ctx, app_theme);
@@ -1125,6 +1137,8 @@ impl YoumengApp {
             toast_since: std::time::Instant::now(),
             toast_shown: None,
             window_prefs,
+            boss_key,
+            boss_recording: false,
             performance,
             shell: crate::shell::ShellController::new(),
             import_job: import_job::ImportJob::new(),
@@ -1416,9 +1430,37 @@ impl eframe::App for YoumengApp {
             use raw_window_handle::HasWindowHandle;
             if let Ok(handle) = frame.window_handle() {
                 if let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw() {
-                    self.shell.apply(win32.hwnd.get(), self.window_prefs);
+                    // 录制老板键期间临时注销热键：否则按到旧组合键会直接触发隐藏/退出。
+                    let boss = if self.boss_recording {
+                        crate::shell::suspended(&self.boss_key)
+                    } else {
+                        self.boss_key.clone()
+                    };
+                    self.shell.apply(win32.hwnd.get(), self.window_prefs, &boss);
                 }
             }
+        }
+        // 右上角 X：默认「隐藏到托盘」而不是退出（退出走托盘菜单，或把老板键设成「退出应用」）。
+        // 只有托盘图标被关掉时才允许 X 直接退出 —— 否则窗口藏起来就再也找不回来了。
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if crate::shell::take_quit_request() {
+                crate::diag::log_line("window: close allowed (quit requested)");
+            } else if self.window_prefs.show_tray {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                crate::shell::hide_to_tray(ctx);
+            } else {
+                crate::diag::log_line("window: close (tray disabled, cannot hide)");
+            }
+        }
+        // 老板键（系统级热键）：窗口过程只登记意图，这里执行。放在这里而不是窗口过程里，
+        // 是因为在自己的消息处理中 SW_HIDE 会让事件循环空转（隐藏后仍吃满一个核）。
+        match crate::shell::take_boss_action() {
+            Some(crate::shell::BossAction::Hide) => {
+                crate::diag::log_line("window: boss key hide");
+                crate::shell::hide_to_tray(ctx);
+            }
+            // 退出动作在窗口过程里直接完成（不依赖下一帧，隐藏状态下也能退）。
+            Some(crate::shell::BossAction::Quit) | None => {}
         }
         #[cfg(not(windows))]
         {
@@ -1781,6 +1823,7 @@ impl YoumengApp {
         let mut bindings_changed = false;
         let mut auto_read_changed = false;
         let mut window_changed = false;
+        let mut boss_key_changed = false;
         let mut performance_changed = false;
         let tab = self.settings_page_tab;
         let pad = 20.0;
@@ -1809,13 +1852,18 @@ impl YoumengApp {
                             app_settings_ui::autoread_page(ui, &mut self.auto_read_prefs);
                     }
                     SettingsPageTab::Window => {
-                        let (shell_changed, perf_changed) = app_settings_ui::window_shell_page(
-                            ui,
-                            &mut self.window_prefs,
-                            &mut self.performance,
-                            &mut self.toast,
-                        );
+                        let (shell_changed, boss_changed, perf_changed) =
+                            app_settings_ui::window_shell_page(
+                                ui,
+                                ctx,
+                                &mut self.window_prefs,
+                                &mut self.boss_key,
+                                &mut self.boss_recording,
+                                &mut self.performance,
+                                &mut self.toast,
+                            );
                         window_changed = shell_changed;
+                        boss_key_changed = boss_changed;
                         performance_changed = perf_changed;
                     }
                 });
@@ -1839,7 +1887,17 @@ impl YoumengApp {
                 .set_app_json(crate::shell::KEY_SHOW_TRAY, &self.window_prefs.show_tray);
             // 立即生效（下一帧 update 也会再走一次缓存命中的 apply）。
             if let Some(hwnd) = self.shell.current_hwnd() {
-                self.shell.apply(hwnd, self.window_prefs);
+                self.shell.apply(hwnd, self.window_prefs, &self.boss_key);
+            }
+        }
+        if boss_key_changed {
+            self.boss_key = self.boss_key.clone().sanitized();
+            let _ = self
+                .store
+                .set_app_json(crate::shell::KEY_BOSS_KEY, &self.boss_key);
+            // 立即重注册（新组合键马上可用，旧组合键立刻失效）。
+            if let Some(hwnd) = self.shell.current_hwnd() {
+                self.shell.apply(hwnd, self.window_prefs, &self.boss_key);
             }
         }
         if performance_changed {

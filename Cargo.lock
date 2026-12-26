@@ -4232,7 +4232,7 @@ dependencies = [
 
 [[package]]
 name = "youmeng-app"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -4249,7 +4249,7 @@ dependencies = [
 
 [[package]]
 name = "youmeng-core"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "dirs 5.0.1",
  "encoding_rs",

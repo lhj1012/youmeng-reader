@@ -182,6 +182,103 @@ pub enum ReaderViewMode {
     Scroll,
 }
 
+/// 老板键动作：藏起来还是直接退出。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BossKeyAction {
+    /// 把主窗口隐藏到系统托盘（应用继续在后台运行）。
+    #[default]
+    Hide,
+    /// 直接关闭应用（与托盘菜单「退出」等价）。
+    Quit,
+}
+
+impl BossKeyAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            BossKeyAction::Hide => "隐藏到托盘",
+            BossKeyAction::Quit => "退出应用",
+        }
+    }
+}
+
+/// 老板键（系统级全局热键）设置。
+///
+/// 组合键 = 修饰键（Ctrl / Alt / Shift）+ 一个普通键；`key` 用 egui `Key::name()`
+/// 的写法（"K" / "F9" / "Space" …），由 app 层翻译成 Win32 虚拟键码。
+/// 默认开启、`Ctrl+Alt+K`、「隐藏到托盘」；注册失败（组合键被占用）时设置页会显示原因。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BossKeyPrefs {
+    pub enabled: bool,
+    pub key: String,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub action: BossKeyAction,
+}
+
+impl Default for BossKeyPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            key: "K".to_string(),
+            ctrl: true,
+            alt: true,
+            shift: false,
+            action: BossKeyAction::Hide,
+        }
+    }
+}
+
+impl BossKeyPrefs {
+    /// 是否带修饰键。系统级热键必须带修饰键，否则会劫持普通输入。
+    pub fn has_modifier(&self) -> bool {
+        self.ctrl || self.alt || self.shift
+    }
+
+    /// 是否真的会注册（启用 + 有修饰键 + 键名非空）。
+    pub fn is_effective(&self) -> bool {
+        self.enabled && self.has_modifier() && !self.key.trim().is_empty()
+    }
+
+    /// 组合键文本，例如 `Ctrl+Alt+K`。
+    pub fn label(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        let key = if self.key.trim().is_empty() {
+            "?"
+        } else {
+            self.key.trim()
+        };
+        if parts.is_empty() {
+            key.to_string()
+        } else {
+            format!("{}+{key}", parts.join("+"))
+        }
+    }
+
+    /// 修掉无效值：键名空 → 回默认 K；没有修饰键 → 补齐 Ctrl+Alt（否则热键无效）。
+    pub fn sanitized(mut self) -> Self {
+        if self.key.trim().is_empty() {
+            self.key = "K".to_string();
+        }
+        if !self.has_modifier() {
+            self.ctrl = true;
+            self.alt = true;
+        }
+        self
+    }
+}
+
 impl ReaderViewMode {
     pub fn label(self) -> &'static str {
         match self {
@@ -287,5 +384,49 @@ mod tests {
         s.auto_read.vertical_speed = 66;
         let json = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<AppSettings>(&json).unwrap(), s);
+    }
+
+    #[test]
+    fn boss_key_defaults_and_label() {
+        let b = BossKeyPrefs::default();
+        assert!(b.enabled, "默认开启（开箱即用；被占用时设置页会显示原因）");
+        assert_eq!(b.label(), "Ctrl+Alt+K");
+        assert!(b.is_effective());
+        assert_eq!(b.action.label(), "隐藏到托盘");
+        // 关掉开关就不注册（也不会与其它程序抢热键）。
+        let off = BossKeyPrefs {
+            enabled: false,
+            ..b.clone()
+        };
+        assert!(!off.is_effective());
+    }
+
+    #[test]
+    fn boss_key_sanitized_adds_modifier_and_key() {
+        let bad = BossKeyPrefs {
+            enabled: true,
+            key: "  ".to_string(),
+            ctrl: false,
+            alt: false,
+            shift: false,
+            action: BossKeyAction::Quit,
+        };
+        let fixed = bad.sanitized();
+        assert_eq!(fixed.key, "K");
+        assert!(fixed.has_modifier(), "没有修饰键必须补齐，否则会劫持普通输入");
+        assert!(fixed.is_effective());
+        assert_eq!(fixed.label(), "Ctrl+Alt+K");
+    }
+
+    #[test]
+    fn boss_key_json_is_forward_compatible() {
+        // 只有部分字段的旧 JSON：其余用默认值补齐（#[serde(default)]）。
+        let p: BossKeyPrefs =
+            serde_json::from_str(r#"{"enabled": true, "key": "F9"}"#).unwrap();
+        assert!(p.enabled);
+        assert_eq!(p.label(), "Ctrl+Alt+F9");
+        assert_eq!(p.action, BossKeyAction::Hide);
+        let json = serde_json::to_string(&BossKeyPrefs::default()).unwrap();
+        assert_eq!(serde_json::from_str::<BossKeyPrefs>(&json).unwrap(), BossKeyPrefs::default());
     }
 }
